@@ -22,24 +22,25 @@ const pendingFile = () => `${appHome()}/pr-data/pending-tabs.json`;
 // The terminal of the tab just started: `hc ls` names the tab in its `where`, and `hc get` says which space it is in
 // (labels["herdr.space"]), which tab that is (labels["herdr.tab"], as `tab`), when it was created and what its agent
 // reports. The newest match wins: `hc` lists terminals in creation order, another space may hold a tab of the same
-// name, and an older tab of that name may still be open.
-async function findTab({ space, name, since }) {
+// name, and an older tab of that name may still be open. prUrl: the change the text is for, so a tab of another
+// repository's change of the same number is not taken for it when the name alone does not tell (pr.js tabTerminal).
+async function findTab({ space, name, since, prUrl = null }) {
   const r = await hc(["ls", "--json"]).catch(() => null);
   const named = terminalsIn(r?.stdout).filter((x) => Boolean(name) && typeof x?.where === "string" && x.where.includes(name));
   const got = await Promise.all(named.map((x) => getTerminal(x.address)));
-  const t = tabTerminal(got.filter((x) => !Number.isFinite(x?.created_ms) || x.created_ms >= since - 2000), { space, name });
+  const t = tabTerminal(got.filter((x) => !Number.isFinite(x?.created_ms) || x.created_ms >= since - 2000), { space, name, prUrl });
   return t ? { ...t, tab: tabId(t) } : null;
 }
 
 // Waits for that terminal's agent to report ready. Resolves { address, tab } when it is ready, { address, tab,
 // finished: true } when its program ended first (a plain shell is never ready either), { stopped: true } when stopped()
 // says the note is superseded, and { address, tab } with no address when 60 s pass without either.
-async function waitReady(cx, { space, name, since, stopped }) {
+async function waitReady(cx, { space, name, since, prUrl = null, stopped }) {
   const until = Date.now() + READY_MS;
   let found = null;
   for (;;) {
     if (stopped()) return { stopped: true };
-    const t = found ? await getTerminal(found.address) : await findTab({ space, name, since });
+    const t = found ? await getTerminal(found.address) : await findTab({ space, name, since, prUrl });
     if (t) {
       found = t;
       if (agentReady(t)) return { address: t.address, tab: tabId(t) };
@@ -107,7 +108,7 @@ export async function startAgentTab(cx, { profile, space, folder, name, argv, te
   if (delivery === "arg") return { delivery, name, sent: true, stopped: false, terminal: null, tab: null };
   const rec = { id: `${since.toString(36)}-${Math.random().toString(36).slice(2, 8)}`, name, space, folder, text, what, prUrl, at: since, by };
   const recorded = await recordPending(rec);
-  const found = await waitReady(cx, { space, name, since, stopped });
+  const found = await waitReady(cx, { space, name, since, prUrl, stopped });
   if (found.stopped) return { delivery, name, sent: false, stopped: true, terminal: null, tab: null };
   if (!found.address) return { delivery, name, sent: false, stopped: false, terminal: null, tab: null };
   // Claimed before the send: a tick of another copy that took the record sends the text instead, and this copy never
@@ -141,7 +142,7 @@ export async function deliverPending({ uid = null, note = () => {}, now = Date.n
     }
     // The copy that opened the tab gets its grace: it may still be finishing its own send.
     if (now - rec.at < PENDING_GRACE_MS) { out.push({ id: rec.id, name: rec.name, action: "wait" }); continue; }
-    const terminal = await findTab({ space: rec.space, name: rec.name, since: rec.at });
+    const terminal = await findTab({ space: rec.space, name: rec.name, since: rec.at, prUrl: rec.prUrl });
     if (!agentReady(terminal)) { out.push({ id: rec.id, name: rec.name, action: "wait" }); continue; }
     const claim = await claimPending(rec.id);
     if (claim !== "taken") { out.push({ id: rec.id, name: rec.name, action: claim === "gone" ? "taken" : "wait" }); continue; }

@@ -2060,11 +2060,26 @@ export const agentReady = (terminal) => Boolean(terminal?.status?.app && ["idle"
 // The newest terminal of the tab `tab.new` just started: one labelled with the space it started in and a `where` that
 // names the tab (`hc ls` gives `where` at the top, `hc get` among the labels). `hc` lists terminals in creation order,
 // so the last match is the newest.
-export function tabTerminal(list, { space = null, name = "" } = {}) {
+// A name alone does not always name one tab: it can leave the repository out ("fix PR #7"), and another repository's tab
+// of the same number says the same then. A record that carries its prUrl names the repository and the number, so the
+// tab must say both too; when no tab of that name does, the record waits for a tab it can name rather than sending
+// its text to a guess. Without a prUrl the newest match stands, as before.
+export function tabTerminal(list, { space = null, name = "", prUrl = null } = {}) {
   const where = (x) => (typeof x?.where === "string" ? x.where : typeof x?.labels?.where === "string" ? x.labels.where : "");
   const named = (x) => Boolean(name) && where(x).includes(name);
-  return [...(list ?? [])].reverse().find((x) => x && named(x) && (space == null || !x.labels || x.labels["herdr.space"] === space)) ?? null;
+  const pool = [...(list ?? [])].reverse().filter((x) => x && named(x) && (space == null || !x.labels || x.labels["herdr.space"] === space));
+  const ref = tabRef(prUrl);
+  return ref ? pool.find((x) => tabSays(where(x), ref)) ?? null : pool[0] ?? null;
 }
+// The repository's last segment and the number a link names, as a tab's name spells them (tabName, and "PR #7" from
+// hostWord): {segment, number}; null when the link names no pull or merge request.
+function tabRef(url) {
+  const link = parseLink(url), segment = String(link?.repo ?? "").split("/").filter(Boolean).pop();
+  return link?.number && segment ? { segment, number: link.number } : null;
+}
+// Whether a tab's name says that repository and that number as whole words: a tab of "acme/bookshelf#70" does not say
+// "bookshelf #7", and one of "acme/mybookshelf" does not say "bookshelf".
+const tabSays = (where, { segment, number }) => new RegExp(`(^|[^\\w.-])${segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\w.-]|$)`).test(where) && new RegExp(`#${number}(?!\\d)`).test(where);
 // ---- a delivery an agent tab has yet to receive
 
 // A harness tab starts bare, so its text waits in pr-data/pending-tabs.json from before the wait until a copy of the

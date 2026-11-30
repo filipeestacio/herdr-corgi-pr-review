@@ -2094,10 +2094,10 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
 {
   const { deliverPending, startAgentTab } = await import("./agent-tab.js");
   const { pendingTabs, harnessProfile } = await import("./pr.js");
-  const FILE = "/h/pr-data/pending-tabs.json", NAME = "corgi-demo fix github #2";
+  const FILE = "/h/pr-data/pending-tabs.json", NAME = "corgi-demo fix PR #2", PR = "https://github.com/saefty/corgi-demo/pull/2";
   const hadFile = S.files.has(FILE), fileWas = S.files.get(FILE);
   const was = { hc: S.hc, runs: S.runs, writes: S.writes, exec: S.exec, props: S.props, store: new Map(S.store) };
-  const rec = (extra = {}) => ({ id: "p1", name: NAME, space: "s1", folder: "/h/base", text: "Fix this finding.", what: "fix text", prUrl: "https://github.com/o/r/pull/7", by: "copy1", at: Date.now() - 5000, ...extra });
+  const rec = (extra = {}) => ({ id: "p1", name: NAME, space: "s1", folder: "/h/base", text: "Fix this finding.", what: "fix text", prUrl: PR, by: "copy1", at: Date.now() - 5000, ...extra });
   const tab = (state = "idle") => ({ address: "t9", where: NAME, created_ms: Date.now() - 4000, labels: { "herdr.space": "s1" }, ...(state ? { status: { app: "opencode", state } } : {}) });
   let calls = [];
   const hcTab = (state = "idle") => { calls = []; S.hc = async (args) => { calls.push(args);
