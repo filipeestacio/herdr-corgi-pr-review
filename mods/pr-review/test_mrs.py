@@ -179,3 +179,41 @@ try:
 except SystemExit as e:
     assert "not signed in" in str(e), e
 print("mine failures ok")
+
+# The reviews waiting for the person: the username from the CLI, its merge requests newest first, each with its
+# project path, at most 50.
+OLDER = {**MR, "iid": 21, "web_url": "https://gitlab.com/g/nested/team/-/merge_requests/21", "updated_at": "2026-11-20T09:00:00.000Z"}
+NEWER = {**MR, "iid": 22, "web_url": "https://gitlab.com/g/sub/p/-/merge_requests/22", "updated_at": "2026-11-27T09:00:00.000Z"}
+def reviewing(args, **kw):
+    calls.append(args)
+    if args[-1] == "user":
+        return subprocess.CompletedProcess(args, 0, json.dumps({"username": "ann", "id": 1}), "")
+    return subprocess.CompletedProcess(args, 0, json.dumps([OLDER, FOREIGN, NEWER, NEWER]), "")
+calls.clear()
+mrs.WHO.clear()  # a new process
+mrs.subprocess.run = reviewing
+got = mrs.reviewer_requests()
+assert [p["number"] for p in got] == [22, 21], got
+assert [p["repo"] for p in got] == ["g/sub/p", "g/nested/team"], got
+assert got[0] == {**mrs.to_pr(NEWER), "repo": "g/sub/p"}, got[0]
+assert calls[0] == ["glab", "api", "user"], calls
+assert calls[1] == ["glab", "api", "merge_requests?scope=all&state=opened&reviewer_username=ann&per_page=50"], calls
+assert [p["number"] for p in mrs.reviewer_requests()] == [22, 21]
+assert [c[-1] for c in calls].count("user") == 1, f"the username is asked once per process: {calls}"
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    assert mrs.main(["mrs.py", "reviewer_requests"]) == 0
+assert [p["number"] for p in json.loads(out.getvalue())] == [22, 21], out.getvalue()
+# The host is asked for 50: whatever it answers, no more than 50 are printed.
+CROWD = [{**MR, "iid": n, "web_url": f"https://gitlab.com/g/p/-/merge_requests/{n}", "updated_at": f"2026-11-{(n % 28) + 1:02d}T09:00:00.000Z"} for n in range(1, 56)]
+mrs.subprocess.run = lambda args, **kw: subprocess.CompletedProcess(args, 0, json.dumps(CROWD) if args[-1] != "user" else json.dumps({"username": "ann"}), "")
+assert len(mrs.reviewer_requests()) == 50
+# An unsigned CLI stops the script with its reason, as the other commands do.
+mrs.WHO.clear()
+mrs.subprocess.run = fake("", 1, "glab: not signed in\nfor host gitlab.com")
+try:
+    mrs.reviewer_requests()
+    raise AssertionError("an unsigned glab must stop the script")
+except SystemExit as e:
+    assert "not signed in" in str(e), e
+print("reviewer_requests ok")

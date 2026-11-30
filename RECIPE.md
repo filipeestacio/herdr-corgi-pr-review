@@ -57,6 +57,10 @@ corners and a 1 px `border`:
   answered. `Sessions` is the old `Mine`: the PRs your Claude sessions opened (`prs.json`), read in memory and
   never reloaded, and the list that still carries the session, so comments reach the agent that wrote the code. A
   space with no remembered pick starts on `Mine` (`This space` when a branch checked out here has an open PR).
+- `Review requested` is asked of both hosts, as `Mine` is: GitHub's `gh search prs --review-requested=@me` and
+  GitLab's open merge requests where you are a reviewer (`mrs.py reviewer_requests`, with the username from
+  `glab api user`), merged by URL into one list in `sources.json` with a ↻. If one host cannot be asked, the list
+  shows the other's and names the host that failed; it errors only when neither answered.
 - The file list (28 px rows, up to 200 px): folder dimmed, file name, `● n` comments in `accent`, `+/−`.
 - A Diff / File toggle and `VS Code ↗` for the open file; File shows the file in a read-only editor (markdown
   rendered).
