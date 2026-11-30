@@ -113,6 +113,13 @@ const all = [f("m1", "medium", { breaks: { node: "c" } }), sec, f("l1", "low"), 
   // No analysis: the reviewers' findings under the PR's line, and it says so.
   const none = overviewMd({ ...base, findings: [f("r1", "medium")], statusOf });
   assert.match(none, /\*\*Verdict:\*\* 1 unresolved finding\nNo analysis of this diff yet[^\n]*\n\n## Unresolved findings\n\n### Other findings\n\n- \*\*medium\*\*: T r1 /);
+  // A fix the PR carries is not unresolved here either: the verdict names it in the page's own words, and it is not one
+  // of the findings that belong to no criterion.
+  const carrying = overviewMd({ ...base, findings: [f("r1", "medium"), f("p1", "high")], statusOf, stageOf: (x) => (x.id === "p1" ? "in_pr" : null) });
+  assert.match(carrying, /\*\*Verdict:\*\* 1 unresolved finding · 1 in the PR to verify\n/);
+  assert.match(carrying, /### Other findings\n\n- \*\*medium\*\*: T r1 \(`a\.py:3`\)\n/);
+  assert.doesNotMatch(carrying, /T p1/, "a fix the PR carries is not listed as unresolved");
+  assert.match(overviewMd({ ...base, ai, findings: [...all, f("p1", "high")], statusOf, stageOf: (x) => (x.id === "p1" ? "in_pr" : null) }), /\*\*Verdict:\*\* 1 security cause, high \(assumed reachable\) · 0 of 2 acceptance criteria met · 1 in the PR to verify\n/);
   console.log("ok overview");
 }
 
@@ -125,6 +132,11 @@ const all = [f("m1", "medium", { breaks: { node: "c" } }), sec, f("l1", "low"), 
   assert.match(text, /## Findings: 3 unresolved, 1 high, 1 medium, 1 low\n\n- \*\*high\*\* security: T s1 [^\n]*\n  - Anyone calls it\.\n\n- \*\*medium\*\*: T m1 [^\n]*\n\n- \*\*low\*\*: T l1 [^\n]*\n\n## Pictures \(1\)\n\n### Sequence: Call\n\n```mermaid\nsequenceDiagram\n/);
   assert.match(text, /## Functions with example values \(1\)\n\n- `remind` at `a\.py:3`\n  - in: `id` \(int\), for example `7`\n  - out: dict, for example `\{\}`\n  - side effects: mails\n  - calls: `send`\n$/);
   assert.match(layerMd({ title: "Docs", risk: "skim" }, base), /# Layer: Docs\n\n\*\*Risk:\*\* low, skimmed by the analysis\n\n## Findings: none unresolved\n$/);
+  // A fix the PR carries is not unresolved in a layer either: the heading counts it as the tab does and names it, and
+  // it stands under its own heading rather than among the ones to work on.
+  const prStep = layerMd(step, { ...base, findings: [...all, f("p1", "high")], statusOf, stageOf: (x) => (x.id === "p1" ? "in_pr" : null) });
+  assert.match(prStep, /## Findings: 3 unresolved, 1 high, 1 medium, 1 low · 1 in the PR to verify\n\n- \*\*high\*\* security: T s1 [^\n]*\n  - Anyone calls it\.\n\n- \*\*medium\*\*: T m1 [^\n]*\n\n- \*\*low\*\*: T l1 [^\n]*\n\n## In the PR, not verified yet \(1\)\n\n- \*\*high\*\*: T p1 \(`a\.py:3`\)\n\n## Pictures \(1\)/);
+  assert.match(layerMd(step, { ...base, findings: [f("p1", "high")], statusOf, stageOf: () => "in_pr" }), /## Findings: none unresolved · 1 in the PR to verify\n/);
   console.log("ok layer");
 }
 
@@ -148,6 +160,12 @@ const all = [f("m1", "medium", { breaks: { node: "c" } }), sec, f("l1", "low"), 
   assert.match(more, /- \*\*File:\*\* `a\.py:3`, 2 changed places in this PR\n/); assert.match(more, /- \*\*Layers on this code:\*\* The route\n/);
   assert.match(more, /## Code where the flow breaks\n\nCode `a\.py:1-3`:\n\n```diff\n a\n\+b\n c\n```\n/);
   assert.match(architectureMd({ ...base, ai: { arch: null } }), /# Architecture impact\n\nThe analysis has no architecture picture for this PR\.\n$/);
+  // A fix the PR carries is not unresolved on this page either, as the page draws its marks: the card and the places
+  // that break keep the unresolved ones only.
+  const carrying = architectureMd({ ...base, ai, findings: [...all, f("p1", "high", { breaks: { node: "c" } })], statusOf, stageOf: (x) => (x.id === "p1" ? "in_pr" : null) });
+  assert.match(carrying, /### consumer\n\n- new\n- \*\*File:\*\* the analysis names no file for this card\n- \*\*Unresolved findings \(2\):\*\*\n  - \*\*high\*\* security: T s1 [^\n]*\n  - \*\*medium\*\*: T m1 /);
+  assert.match(carrying, /## Where the flow breaks \(2\)\n/);
+  assert.doesNotMatch(carrying, /T p1/);
   console.log("ok architecture");
 }
 

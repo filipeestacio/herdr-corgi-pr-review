@@ -28,7 +28,9 @@ const SOURCE = { analysis: "Analysis", security: "Security review", claude: "Cod
 const ASK = { met: "met", partly: "partly", broken: "broken", not_done: "not done", extra: "extra" };
 const KIND = { architecture: "Architecture", flow: "Flow", sequence: "Sequence", state_machine: "State diagram", steps: "Steps" };
 const RANK = { critical: 0, high: 1, medium: 2, low: 3 };
-const unresolved = (st) => st !== "fixed" && st !== "dismissed";
+// The findings a page calls unresolved, as the tab and the count line count them (pr.js OPEN_GROUPS): what still needs
+// work, so a fix the PR head already carries is not one of them.
+const stillOpen = (statusOf, stageOf) => (f) => OPEN_GROUPS.includes(findingGroup(stageOf(f), statusOf(f)));
 const flat = (s) => String(s ?? "").replace(/[\u0000-\u001f\s]+/g, " ").trim();
 const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 // The parts of a text, nested as they come; "" is a blank line, false and null are left out (so a condition on a
@@ -295,8 +297,11 @@ const componentsTable = (list) => table(["Component", "Kind", "Status", "Where",
 // (pr.js costLine), flow (the flow picture the page shows). code: rowsOf(file) for the code blocks.
 const ROW_KIND = { security: "Security", criterion: "Criterion", ask: "Criterion", finding: "Finding", conflict: "Merge conflict", ci: "CI check", rule: "Repo rule", verify: "Fix to verify", in_pr: "Fix in the PR", overlap: "Overlapping PR", resilience: "Resilience" };
 // size: "9 files +178 −10"; funnel: pr.js funnel() of the findings (how many reports became how many findings).
-export function overviewMd({ pr, head, ai = null, findings = [], statusOf = () => "open", checks = [], related = null, verdict: said = null, action = null, rows = null, nc = null, resLine = null, cost = null, flow = null, code = null, size = null, funnel = null }) {
-  const list = taskList(ai?.asks ?? [], findings, ai?.unlinked ?? [], statusOf), verdict = said ?? (ai || findings.length ? verdictParts(list, findingCounts(findings, statusOf), { failed: checks.filter((c) => c.ok === false).length, oldRules: Boolean(ai?.securityFrom?.predates) }) : []);
+// stageOf: pr.js fixStage through findingGroup, as the page counts: the task check and the verdict leave out a fix the
+// PR already carries, and the verdict names it ("2 in the PR to verify").
+export function overviewMd({ pr, head, ai = null, findings = [], statusOf = () => "open", stageOf = () => null, checks = [], related = null, verdict: said = null, action = null, rows = null, nc = null, resLine = null, cost = null, flow = null, code = null, size = null, funnel = null }) {
+  const isOpen = stillOpen(statusOf, stageOf), list = taskList(ai?.asks ?? [], findings, ai?.unlinked ?? [], statusOf, findings.filter(isOpen)),
+    verdict = said ?? (ai || findings.length ? verdictParts(list, findingCounts(findings, statusOf, stageOf), { failed: checks.filter((c) => c.ok === false).length, oldRules: Boolean(ai?.securityFrom?.predates) }) : []);
   const line = (f) => `- ${findingLine(f, statusOf(f))}`, cx = codeContext(code);
   const before = (r) => [`- **${ROW_KIND[r.kind] ?? r.kind}:** ${r.finding ? findingLine(r.finding, statusOf(r.finding)) : `${flat(r.title)}${r.where ? ` (\`${r.where}\`)` : ""}`}${r.ask && !r.finding ? ` (${ASK[r.ask.state] ?? r.ask.state})` : ""}`,
     Boolean(r.why) && `  - ${flat(r.why)}`, (r.asks ?? []).length > 0 && `  - Breaks: ${r.asks.map((x) => flat(x.short || x.text || x)).join("; ")}`, r.finding?.path_certainty && `  - ${{ assumed: "assumed reachable", confirmed: "confirmed reachable", derived: "reachable by the code" }[r.finding.path_certainty] ?? `reach ${r.finding.path_certainty}`}`, (r.also ?? []).length > 0 && `  - Same cause also at ${r.also.join(", ")}`,
@@ -345,8 +350,9 @@ export function overviewMd({ pr, head, ai = null, findings = [], statusOf = () =
 // deps: the titles of the layers it builds on; access: what it opens (views.js layerAccess text); hunks: its hunks
 // [{path, rows}] for the code blocks (each one's first lines); code: rowsOf(file) for the findings' lines.
 // open: every unresolved finding of the review (a state diagram marks the moves they hang on), else the layer's.
-export function layerMd(step, { pr, head, n = null, files = [], findings = [], statusOf = () => "open", deps = [], access = null, hunks = [], code = null, open: allOpen = null } = {}) {
-  const open = bySeverity(findings.filter((f) => unresolved(statusOf(f)))), cx = codeContext(code);
+// stageOf: pr.js fixStage through findingGroup, as the page counts: a fix the PR carries is not unresolved here either.
+export function layerMd(step, { pr, head, n = null, files = [], findings = [], statusOf = () => "open", stageOf = () => null, deps = [], access = null, hunks = [], code = null, open: allOpen = null } = {}) {
+  const isOpen = stillOpen(statusOf, stageOf), open = bySeverity(findings.filter(isOpen)), inPr = bySeverity(findings.filter((f) => findingGroup(stageOf(f), statusOf(f)) === "in_pr")), cx = codeContext(code);
   const span = (h) => { const ns = (h.rows ?? []).map((r) => r.n).filter((x) => x > 0); return ns.length ? cx.block(h.path, ns[0], ns.at(-1), 0) : []; };
   const flow = (f) => [`- \`${flat(f.function)}\`${f.at ? ` at \`${f.at}\`` : ""}`,
     ...(f.inputs ?? []).map((i) => `  - in: \`${flat(i.name)}\` (${flat(i.type)})${i.example ? `, for example \`${flat(i.example)}\`` : ""}`),
@@ -359,7 +365,8 @@ export function layerMd(step, { pr, head, n = null, files = [], findings = [], s
     Boolean(step.text) && [step.text.trim(), ""],
     files.length > 0 && ["## Files", "", ...files.map((f) => `- \`${f}\``), ""],
     step.questions?.length > 0 && ["## Questions to check", "", ...step.questions.map((q, k) => `- ${step.questionFiles?.[k] ? `\`${step.questionFiles[k]}\`: ` : ""}${flat(q)}`), ""],
-    [`## Findings: ${open.length ? `${open.length} unresolved, ${sevCount(open)}` : "none unresolved"}`, "", ...open.flatMap((f) => [`- ${findingLine(f, statusOf(f))}`, Boolean(f.effect) && `  - ${flat(f.effect)}`, "", ...cx.block(f.file, f.line, f.end)]), ""],
+    [`## Findings: ${open.length ? `${open.length} unresolved, ${sevCount(open)}` : "none unresolved"}${inPr.length ? ` · ${inPr.length} in the PR to verify` : ""}`, "", ...open.flatMap((f) => [`- ${findingLine(f, statusOf(f))}`, Boolean(f.effect) && `  - ${flat(f.effect)}`, "", ...cx.block(f.file, f.line, f.end)]), ""],
+    inPr.length > 0 && [`## In the PR, not verified yet (${inPr.length})`, "", ...inPr.map((f) => `- ${findingLine(f, null)}`), ""],
     step.visuals?.length > 0 && [`## Pictures (${step.visuals.length})`, "", ...step.visuals.map((v) => visualMd(v, "###", allOpen ?? open))],
     step.flows?.length > 0 && [`## Functions with example values (${step.flows.length})`, "", ...step.flows.map(flow), ""],
     cx.on && hunks.length > 0 && [`## Code of this layer (${count(hunks.length, "hunk")})`, "", "The first lines of each hunk; the rest is in the diff.", "", ...hunks.flatMap(span)]);
@@ -372,10 +379,11 @@ export function layerMd(step, { pr, head, n = null, files = [], findings = [], s
 // The map is the one the page draws (views.js mapArch: the Internet card at the way in; the systems as frames, a
 // card's zone in its text, the unresolved findings at a card or a call as arch.js archMarks counts them).
 // layersOf(n): the titles of the layers that read a card's code; placesIn(path): how many changed places of the PR
-// are in a file (both from the view; without them those lines are left out).
-export function architectureMd({ pr, head, ai, findings = [], statusOf = () => "open", code = null, layersOf = null, placesIn = null, impact = null, infra = null, schema = null }) {
+// are in a file (both from the view; without them those lines are left out). stageOf: pr.js fixStage through
+// findingGroup, as the page draws its marks: a fix the PR carries is not an unresolved finding at a card.
+export function architectureMd({ pr, head, ai, findings = [], statusOf = () => "open", stageOf = () => null, code = null, layersOf = null, placesIn = null, impact = null, infra = null, schema = null }) {
   const a = ai?.arch, nodes = a?.nodes ?? [], name = (id) => flat(nodes.find((n) => n.id === id)?.label ?? (id === "internet" ? "Internet" : id));
-  const openAll = findings.filter((f) => unresolved(statusOf(f))), marks = a ? archMarks(a, openAll, ai?.access, ai?.threats ?? []) : null, drawn = a ? mapArch(a, ai?.access ?? [], ai?.bypasses ?? []) : null, cx = codeContext(code);
+  const isOpen = stillOpen(statusOf, stageOf), openAll = findings.filter(isOpen), marks = a ? archMarks(a, openAll, ai?.access, ai?.threats ?? []) : null, drawn = a ? mapArch(a, ai?.access ?? [], ai?.bypasses ?? []) : null, cx = codeContext(code);
   const call = (e, k) => [`${k + 1}`, `${name(e.from)} → ${name(e.to)}`, transitionText(e), [cardStatus(e) ?? (e.status && e.status !== "unchanged" ? e.status : ""), e.source === "spec" && "spec only", e.crosses && !e.in_process && "crosses a trust boundary", e.in_process && "same process"].filter(Boolean).join(", "),
     marks.edges.get(k) ? `${marks.edges.get(k).severity}: ${marks.edges.get(k).findings.map((f) => flat(f.title)).join("; ")}` : ""];
   // A card as its panel shows it: what it is, its file, the unresolved findings on it and on its calls, its
@@ -400,7 +408,7 @@ export function architectureMd({ pr, head, ai, findings = [], statusOf = () => "
   };
   // With trust zones the diagram's frames are the zones: each card names its group and zone here instead.
   const zones = a?.zones ?? [], group = (n) => flat((a.groups ?? []).find((g) => g.id === n.group)?.label ?? ""), zone = (n) => { const z = zones.find((x) => x.id === n.zone); return z ? `${flat(z.name ?? z.id)} (${z.trust ?? "trust not stated"})` : "none"; };
-  const breaks = bySeverity(findings.filter((f) => (f.breaks?.node || f.breaks?.from) && unresolved(statusOf(f)))); // a place on the map; breaks.transition alone is a move of a state diagram
+  const breaks = bySeverity(findings.filter((f) => (f.breaks?.node || f.breaks?.from) && isOpen(f))); // a place on the map; breaks.transition alone is a move of a state diagram
   const st = (k) => nodes.filter((n) => cardStatus(n) === k).length;
   const sums = [["new", st("new")], ["changed", st("changed")], ["removed", st("removed")]].filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(", ");
   return doc(prLine({ pr, head }), "", "# Architecture impact", "",
