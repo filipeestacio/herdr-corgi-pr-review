@@ -5,12 +5,15 @@ argv[1]: JSON {context: {id, env}, provider?: "<name>"} (the PR's context: Claud
 provider is the one the panel picked for this review).
 Prints {claude: [...], codex: [...], harness: [...], harnessName: "<active profile>", harnesses: [{name, label,
 command, ok}], providers: [{name, label, kind}], provider: "<name>" | null, providerModels: [...], pinned: [...],
-providerError: "<sentence>" | null}; a CLI that is missing or doesn't answer gives an empty list. A provider whose
+providerError: "<sentence>" | null, reasoning: {levels, default, text, format} | null}; a CLI that is missing or
+doesn't answer gives an empty list. A provider whose
 request fails gives no entries, or the rows from its cache while the failure lasts, and its sentence in providerError.
 Provider: the declared provider's catalog from its baseUrl, cached raw in pr-data/providers.json. Its picker entries
 are built on every read: text-only rows, then prefix keeps and deny drops on the catalog id; `value` is the id through
 the provider's modelId template, the id the runner receives; a price comes from `pricing`, in USD per million tokens,
-for any kind, with priceOverrides winning. The whole filtered catalog is listed, in catalog order; `shortlist` pins
+for any kind, with priceOverrides winning. A row that takes reasoning levels names them in `efforts` (lowest first) and
+the one a review starts at in `effortsDefault`; `reasoning` is the provider's own settings, which the panel uses to put
+a level inside the model id. The whole filtered catalog is listed, in catalog order; `shortlist` pins
 catalog ids in its own order and may set their price, and `pinned` names the pins the catalog holds.
 Harness: the active profile's models, from its shortlist, from a declared provider over HTTP (prefix keeps, deny
 drops), from a command that prints one id per line (prefix keeps), or from the legacy harness.modelList.
@@ -118,6 +121,70 @@ def _filtered(models, prefix="", deny=()):
     """The catalog entries a profile keeps: those that start with `prefix` and match no deny glob."""
     return [m for m in models if str(m.get("value") or "").startswith(prefix)
             and not any(fnmatch.fnmatch(str(m.get("value") or ""), g) for g in deny)]
+
+
+# The reasoning levels a runner may know, lowest first (pr.js EFFORT_RANK): what "the nearest lower" and "the lowest
+# listed" follow, and the order a provider's `levels` is expected in. A row may name levels outside this list.
+EFFORT_RANK = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+REASONING_PARAMETERS = {"reasoning", "reasoning_effort", "effort"}
+
+
+def nearest_effort(levels, want):
+    """The level nearest to `want` among `levels`: `want` itself, else the highest one listed below it, else the lowest
+    listed. None when there is no list or no level is wanted (the model runs without one)."""
+    listed = [x for x in levels or [] if isinstance(x, str) and x.strip()]
+    want = want.strip() if isinstance(want, str) else ""
+    if not listed or not want:
+        return None
+    if want in listed:
+        return want
+    rank = lambda x: EFFORT_RANK.index(x) if x in EFFORT_RANK else -1  # noqa: E731
+    w = rank(want)
+    if w < 0:
+        return listed[0]
+    lower = [x for x in listed if 0 <= rank(x) < w]
+    return max(lower, key=rank) if lower else listed[0]
+
+
+def _levels(value):
+    """A reasoning level list from a config or catalog field: the strings in it, in their order."""
+    return [str(x).strip() for x in value if isinstance(x, str) and str(x).strip()] if isinstance(value, list) else []
+
+
+def _reasoning(spec):
+    """A provider's `reasoning` settings, as the panel uses them: {levels, default, text, format}, each only when it is
+    usable. None when the provider declares none."""
+    got = spec.get("reasoning")
+    if not isinstance(got, dict):
+        return None
+    out = {}
+    levels = _levels(got.get("levels"))
+    if levels:
+        out["levels"] = levels
+    for key in ("default", "text", "format"):
+        value = got.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = value.strip()
+    return out or None
+
+
+def _efforts(row, spec):
+    """The reasoning levels a catalog row offers: its own `reasoning.supported_efforts` (the OpenRouter shape), else the
+    provider's `levels` when the row's `supported_parameters` says it takes a reasoning parameter. [] when none."""
+    row_reasoning = row.get("reasoning") if isinstance(row.get("reasoning"), dict) else {}
+    if isinstance(row_reasoning.get("supported_efforts"), list):
+        return _levels(row_reasoning["supported_efforts"])
+    params = row.get("supported_parameters")
+    takes = {str(x).strip().lower() for x in params} if isinstance(params, list) else set()
+    spec_reasoning = spec.get("reasoning") if isinstance(spec.get("reasoning"), dict) else {}
+    return _levels(spec_reasoning.get("levels")) if takes & REASONING_PARAMETERS else []
+
+
+def _efforts_default(levels, spec):
+    """The level a review runs this model at when nobody picked one: the provider's `default`, brought down to the
+    levels the model offers (nearest_effort). None when either is missing."""
+    reasoning = spec.get("reasoning") if isinstance(spec.get("reasoning"), dict) else {}
+    return nearest_effort(levels, reasoning.get("default"))
 
 
 # A provider's catalog is used for six hours: a picker asks on every render, and a catalog changes by the day. A failed
@@ -235,9 +302,10 @@ def _catalog(data):
 def _entries(rows, spec, label):
     """A provider's raw rows as picker entries, built on every read so a mapping or a filter change needs no request.
     Text-only rows, then prefix keeps and deny drops on the catalog id; `value` goes through the modelId template; a
-    price comes from the row's pricing for any kind, priceOverrides winning. A shortlist pins ids in its own order and
-    may set their price; it does not hide the rest. Returns (entries in catalog order, the pinned ids the catalog
-    holds)."""
+    price comes from the row's pricing for any kind, priceOverrides winning. A row that takes reasoning levels carries
+    them in `efforts` (lowest first) and the one a review uses in `effortsDefault`; `value` stays the id without a
+    level, so the panel can encode the level it picked. A shortlist pins ids in its own order and may set their price;
+    it does not hide the rest. Returns (entries in catalog order, the pinned ids the catalog holds)."""
     prefix = str(spec.get("prefix") or "")
     deny = [g for g in spec.get("deny") or [] if isinstance(g, str)]
     overrides = spec.get("priceOverrides") if isinstance(spec.get("priceOverrides"), dict) else {}
@@ -257,6 +325,11 @@ def _entries(rows, spec, label):
                  "label": str(row.get("display_name") or row.get("name") or short(mid)), "description": label}
         if price is not None:
             entry["price"] = price
+        efforts = _efforts(row, spec)
+        if efforts:
+            entry["efforts"] = efforts
+            default = _efforts_default(efforts, spec)
+            entry["effortsDefault"] = default
         known.setdefault(mid, entry)
     pinned = []
     shortlist = spec.get("shortlist")
@@ -408,7 +481,7 @@ def main():
     with the errors inside it."""
     req = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
     out = {"claude": [], "codex": [], "harness": [], "harnessName": "claude", "harnesses": [], "providers": [],
-           "provider": None, "providerModels": [], "providerError": None, "pinned": []}
+           "provider": None, "providerModels": [], "providerError": None, "pinned": [], "reasoning": None}
     try:
         out["harnessName"] = llm.active()
         spec = llm.profile()
@@ -436,6 +509,10 @@ def main():
             out["providerModels"], out["pinned"], out["providerError"] = provider_catalog(active)
         except Exception:
             out["providerModels"], out["pinned"] = [], []
+        try:
+            out["reasoning"] = _reasoning(_provider(active)[0])
+        except Exception:
+            out["reasoning"] = None
     try:
         out["claude"] = claude_models(req.get("context"))
     except Exception:

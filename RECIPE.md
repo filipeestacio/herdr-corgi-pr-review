@@ -80,8 +80,10 @@ title bar (traffic lights at 12, 16):
   with no pick the first declared provider is used), the model picker (the active provider's catalog: its pinned models
   first, then `All N models…`, a searchable list; each option with its price or "price not reported"; with no provider
   declared, the active profile's own models; on the built-in Claude Code profile, its own classes, Sonnet or Opus among
-  them, never Haiku: it reads and judges code), then the shown analysis' model and cost (it truncates first when the
-  window is narrow) and, at the right, GitHub's green (`#238636`) `Finish your review ▾`, with the count n while n
+  them, never Haiku: it reads and judges code), the effort control beside the model when that provider's models publish
+  reasoning levels: it sets the level the analysis and the reviewers run at, and the level travels inside the model id
+  (PROVIDERS.md), then the shown analysis' model and cost (it truncates first when the window is narrow) and, at the
+  right, GitHub's green (`#238636`) `Finish your review ▾`, with the count n while n
   comments are pending. The runner is not in this row: `harness` names the profile in `harnesses` whose `command` runs
   the call, and Setup checks its program.
 - The body (`{part: "review"}`): a 420 px left column with the tabs `Files · n`, `Analysis · n`, `Comments · n`,

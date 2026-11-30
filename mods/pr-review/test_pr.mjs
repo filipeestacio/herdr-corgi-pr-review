@@ -1710,3 +1710,32 @@ console.log("ok");
   assert.equal(P.pendingFailedNote("corgi-demo fix github #7", "fix text"), 'The fix text for the tab "corgi-demo fix github #7" was not sent: hc send failed 3 times.');
   console.log("ok a harness tab's text is a small document: five newest, dropped by age or after three tries, sent when the agent is ready");
 }
+
+// ---- the reasoning level inside a model id: the nearest one a model offers, the encoding, and the text pass's level
+{
+  const { nearestEffort, withEffort, textModel } = await import("./pr.js");
+  const BASE = "aircall-llmgateway/anthropic/claude-opus-5-5", FMT = "{id}#{level}";
+  // The level itself while the model lists it; else the highest lower one; else the lowest listed (nothing is below "none").
+  assert.deepEqual([nearestEffort(["low", "medium", "high"], "high"), nearestEffort(["low", "medium"], "high"), nearestEffort(["medium", "high"], "low")],
+    ["high", "medium", "medium"], "the level, the nearest lower, the lowest when nothing is lower");
+  assert.equal(nearestEffort(["none", "low", "medium", "high", "xhigh", "max"], "max"), "max");
+  assert.equal(nearestEffort(["none", "low", "medium", "high"], "xhigh"), "high", "a level above the list: the highest it has");
+  assert.equal(nearestEffort(["low", "medium", "high"], "none"), "low");
+  assert.deepEqual([nearestEffort([], "high"), nearestEffort(["low"], null), nearestEffort(["low"], "")], [null, null, null], "no list, or nothing wanted: no level");
+  assert.equal(nearestEffort(["low", "medium", "high"], "Ultra"), "low", "a word the order does not know: the lowest listed");
+  // The id the runner receives: the provider's format, or the id alone when it encodes no level.
+  assert.equal(withEffort(BASE, "high", FMT), `${BASE}#high`);
+  assert.equal(withEffort(BASE, "medium", "{level}:{id}"), `medium:${BASE}`, "the format decides the shape");
+  assert.deepEqual([withEffort(BASE, null, FMT), withEffort(BASE, "high", ""), withEffort("", "high", FMT), withEffort(BASE, "high", null)],
+    [BASE, BASE, "", BASE], "no level, no format or no id: the id unchanged");
+  // The text pass: `text`, else one step below `default`, in the model's own list.
+  const spec = (extra = {}) => ({ levels: ["low", "medium", "high"], default: "high", format: FMT, ...extra });
+  assert.equal(textModel(BASE, spec(), ["low", "medium", "high"]), `${BASE}#medium`, "one step below the default");
+  assert.equal(textModel(BASE, spec({ text: "low" }), ["low", "medium", "high"]), `${BASE}#low`, "the text level itself");
+  assert.equal(textModel(BASE, spec({ text: "max" }), ["low", "medium", "high"]), `${BASE}#high`, "a text level the model lacks: the nearest lower");
+  assert.equal(textModel(BASE, spec({ default: "low" }), ["low", "medium", "high"]), `${BASE}#low`, "nothing below the lowest");
+  assert.equal(textModel(BASE, spec({ default: "high" }), ["medium"]), `${BASE}#medium`, "one level listed: that one");
+  assert.equal(textModel(BASE, spec(), []), BASE, "a model without levels: no suffix");
+  assert.equal(textModel(BASE, { format: FMT }, ["low", "high"]), BASE, "no default and no text level: no suffix");
+  console.log("ok the reasoning level: nearest lower, the encoded id and the text pass's level");
+}
