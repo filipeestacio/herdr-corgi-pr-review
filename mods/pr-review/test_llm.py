@@ -323,4 +323,57 @@ finally:
             os.environ.pop(name, None)
         else:
             os.environ[name] = value
+
+# ---- a reasoning level the runner does not know: one retry without it, and the level recorded for the panel
+with tempfile.TemporaryDirectory() as d:
+    llm.APP, llm.CONFIG = pathlib.Path(d), pathlib.Path(d) / "pr-review.config.json"
+    PROF = {"name": "runner", "label": "Runner", "command": ["runner", "run", "--model", "{model}", "{prompt}"],
+            "env": {}, "timeout": None, "models": {}, "builtin": False}
+    BASE = "aircall-llmgateway/anthropic/claude-opus-5-5"
+    seen = []
+
+    def variant(args, **kw):
+        seen.append(args)
+        if len(seen) == 1:
+            return subprocess.CompletedProcess(args, 1, "", f"Error: Variant unavailable for {BASE}: high\n")
+        return subprocess.CompletedProcess(args, 0, json.dumps({"answer": {"ok": True}}), "")
+    subprocess.run = variant
+    try:
+        meta = {}
+        got = llm.run_harness("Review analysis", "p", model=f"{BASE}#high", profile=PROF, meta=meta)
+        assert got == {"ok": True}, got
+        assert len(seen) == 2 and seen[1] == ["runner", "run", "--model", BASE, "p"], seen
+        assert meta["effortFallback"] == "high" and meta["model_id"] == BASE, meta
+
+        # Another failure is no variant problem: no second call, and the sentence says what the runner said.
+        seen.clear()
+
+        def boom(args, **kw):
+            seen.append(args)
+            return subprocess.CompletedProcess(args, 1, "", "boom\n")
+        subprocess.run = boom
+        try:
+            llm.run_harness("Review analysis", "p", model=f"{BASE}#high", profile=PROF)
+            raise AssertionError("a failed run gave an answer")
+        except llm.RunFailed as e:
+            assert e.kind == "harness" and "boom" in str(e) and "Choose another model" in str(e), str(e)
+        assert len(seen) == 1, "another error was retried"
+
+        # The level is unknown on the second call too: the run fails after that one retry, with no note.
+        seen.clear()
+
+        def both(args, **kw):
+            seen.append(args)
+            return subprocess.CompletedProcess(args, 1, "", f"Error: Variant unavailable for {BASE}: max\n")
+        subprocess.run = both
+        meta = {}
+        try:
+            llm.run_harness("Review analysis", "p", model=f"{BASE}#max", profile=PROF, meta=meta)
+            raise AssertionError("a run without a usable model gave an answer")
+        except llm.RunFailed as e:
+            assert "Variant unavailable" in str(e), str(e)
+        assert len(seen) == 2 and "effortFallback" not in meta, (seen, meta)
+    finally:
+        subprocess.run = real
+        llm.APP, llm.CONFIG = saved
 print("ok")

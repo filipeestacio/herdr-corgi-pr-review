@@ -126,6 +126,7 @@ All keys optional.
       "timeout": 8,
       "modelId": "my-runner/{family}/{id}",
       "families": { "google": "google-ai-studio" },
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "high", "text": "medium", "format": "{id}#{level}" },
       "deny": ["*embedding*", "*-tts*"],
       "priceOverrides": { "catalog-id": [2, 10] }
     },
@@ -198,6 +199,15 @@ All keys optional.
 - `modelId` is the id the runner receives, built from the catalog id with `{id}`, `{vendor}` (its raw family) and
   `{family}` (the family with `families` applied, such as `{"google": "google-ai-studio"}`); without a `modelId`, the
   catalog id goes through unchanged.
+- `reasoning` is optional: how a reasoning level travels to the runner, inside the model id. `format` is the template,
+  with `{id}` the id the runner would receive and `{level}` the level (`"{id}#{level}"` gives `…/claude-opus-5-5#high`);
+  without a `format` no level is encoded and the bar shows no effort control. `levels` is used for a catalog row that
+  does not publish its own (`reasoning.supported_efforts`), and then only when the row's `supported_parameters` names
+  `reasoning`, `reasoning_effort` or `effort`. A level the model does not list falls back to the nearest lower one, else
+  the lowest it lists; a model that lists none runs without a level. `default` is the level the analysis and the
+  reviewers run at, and `text` the level for the text-only passes (triage, a review turned into findings); without
+  `text`, one step below `default`. A runner that answers `Variant unavailable for <model>: <level>` is called once
+  more without the level, and the analysis says so where its cost stands.
 - A price comes from the catalog for every `kind`: `pricing.prompt` and `pricing.completion` are per token and shown
   per million. `priceOverrides` maps a catalog id to `[input, output]` USD per million tokens and wins over the
   catalog's price.

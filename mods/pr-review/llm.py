@@ -10,7 +10,8 @@ key is optional (see PROVIDERS.md):
   globalRules   conventions every PR is checked against, besides the repo's own rules files
   harness       the active harness profile's name, or a legacy {command, label, timeout, models, modelList, prefix}
   harnesses     named profiles: {command, label, env, timeout, models}
-  providers     model catalogs read over HTTP by models.py: {label, kind, baseUrl, apiKeyEnv, headers, timeout, priceOverrides}
+  providers     model catalogs read over HTTP by models.py: {label, kind, baseUrl, apiKeyEnv, headers, timeout,
+                priceOverrides, reasoning {levels, default, text, format}}
 A context ({id, env}) comes from the panel: env vars for the call (null unsets one); id is recorded in the ledger.
 """
 import datetime as dt
@@ -33,6 +34,9 @@ SETTINGS = {"disableAllHooks": True, "permissions": {"blockReadsOutsideWorkingDi
 LEAN = ["--no-session-persistence", "--output-format", "json",
         "--settings", json.dumps(SETTINGS), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
         "--disable-slash-commands"]
+# A runner that does not know the reasoning level inside the model id says so: `Variant unavailable for <model>:
+# <level>`. The model it names is the id without the level, which the retry uses.
+VARIANT = re.compile(r"Variant unavailable for\s+(\S+?)\s*:\s*([A-Za-z0-9_.-]+)", re.I)
 
 
 def quote(text, n=200):
@@ -204,7 +208,9 @@ def run_harness(feature, prompt, *, context=None, model="", schema=None, system=
                 profile=None):
     """Runs a harness profile's command and reads its answer: the JSON object it prints (with a schema) or its text.
     No cost or token count is reported for a command the mod does not own. The built-in Claude profile is not a
-    harness: it runs through claude()."""
+    harness: it runs through claude(). A model id carries its reasoning level ("…/claude-opus-5-5#high"); when the
+    runner answers `Variant unavailable for <model>: <level>`, the call is made once more on the id without the level,
+    and `meta["effortFallback"]` names the level, so the panel can say so where the run's cost stands."""
     prof = _profile_arg(profile)
     label, cmd = prof["label"], prof["command"]
     if prof["builtin"]:
@@ -227,19 +233,31 @@ def run_harness(feature, prompt, *, context=None, model="", schema=None, system=
         raise RunFailed(feature, f"{label} needs the environment variable {e.name}, and it is not set. Export it and "
                                 "try again.", "harness", {}) from None
     started = time.monotonic()
-    try:
-        out = subprocess.run(harness_argv(cmd, model, text), capture_output=True, text=True, timeout=alive,
-                             env=run_env, cwd=str(cwd or APP))
-    except subprocess.TimeoutExpired:
-        raise RunFailed(feature, f"{label} did not answer within {alive} s. Try again.", "timeout", {}) from None
-    except FileNotFoundError:
-        raise RunFailed(feature, f"The command for {label} ({cmd[0]!r}) was not found. Check its command in "
-                                "pr-review.config.json.", "harness", {}) from None
-    except OSError as e:
-        raise RunFailed(feature, f"The command for {label} could not start ({e}). Check it in "
-                                "pr-review.config.json.", "harness", {}) from None
+    run_model, fallback = model, None
+    for attempt in (1, 2):
+        try:
+            out = subprocess.run(harness_argv(cmd, run_model, text), capture_output=True, text=True, timeout=alive,
+                                 env=run_env, cwd=str(cwd or APP))
+        except subprocess.TimeoutExpired:
+            raise RunFailed(feature, f"{label} did not answer within {alive} s. Try again.", "timeout", {}) from None
+        except FileNotFoundError:
+            raise RunFailed(feature, f"The command for {label} ({cmd[0]!r}) was not found. Check its command in "
+                                    "pr-review.config.json.", "harness", {}) from None
+        except OSError as e:
+            raise RunFailed(feature, f"The command for {label} could not start ({e}). Check it in "
+                                    "pr-review.config.json.", "harness", {}) from None
+        if out.returncode == 0:
+            break
+        # The level inside the model id was not one the runner knows: one more call on the id the runner named.
+        hit = VARIANT.search(f"{out.stderr or ''}\n{out.stdout or ''}")
+        base = (hit.group(1) or "").strip() if hit else ""
+        level = (hit.group(2) or "").strip() if hit else ""
+        if attempt == 2 or not base or not level or base == run_model:
+            break
+        run_model, fallback = base, level
     ms = int((time.monotonic() - started) * 1000)
-    log(feature, (context or {}).get("id") or "default", model or "harness", 0, 0, ms, out.returncode == 0, tool="harness")
+    log(feature, (context or {}).get("id") or "default", run_model or "harness", 0, 0, ms, out.returncode == 0,
+        tool="harness")
     if out.returncode != 0:
         said = (out.stderr or out.stdout or "").strip().splitlines()
         raise RunFailed(feature, f"{label} failed: {quote(said[0] if said else f'exit {out.returncode}', 200)}. "
@@ -247,7 +265,9 @@ def run_harness(feature, prompt, *, context=None, model="", schema=None, system=
                      {"stderr": (out.stderr or "")[:2000]})
     got = json_in(out.stdout)
     if meta is not None:
-        meta.update(cost=None, tokens=0, usage={}, ms=ms, model_id=model or "harness", result=got, text=out.stdout)
+        meta.update(cost=None, tokens=0, usage={}, ms=ms, model_id=run_model or "harness", result=got, text=out.stdout)
+        if fallback:
+            meta["effortFallback"] = fallback
     if schema is not None:
         if got is None:
             raise RunFailed(feature, f"The answer from {label} could not be read "

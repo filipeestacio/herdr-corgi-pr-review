@@ -258,6 +258,47 @@ try:
     got, pinned, error = models.provider_catalog("pins")
     assert error is None and [m["id"] for m in got] == ["vendor/text-1"] and pinned == ["vendor/text-1"], (got, pinned)
 
+    # ---- reasoning levels: a row's own supported_efforts, else the provider's levels when the row takes a reasoning
+    # parameter; the one a review starts at is the provider's default brought down to the row's list. `value` stays the
+    # id without a level (the panel puts it in with `format`).
+    EFFORT_ROWS = {"data": [
+        {"id": "vendor/opus", "name": "Opus", "supported_parameters": ["tools", "reasoning"]},
+        {"id": "vendor/both", "name": "Both", "supported_parameters": ["reasoning_effort"], "price": None},
+        {"id": "vendor/or", "name": "OR", "supported_parameters": ["tools"],
+         "reasoning": {"supported_efforts": ["none", "low", "medium", "high"]}},
+        {"id": "vendor/plain", "name": "Plain", "supported_parameters": ["tools"]},
+    ]}
+    EFFORT = {"label": "Eff", "kind": "openai", "baseUrl": "https://eff.example/v1", "modelId": "runner/{id}"}
+
+    def effort_spec(**reasoning):
+        return {"providers": {"eff": {**EFFORT, "reasoning": reasoning}}}
+    llm.CONFIG.write_text(json.dumps(effort_spec(levels=["low", "medium", "high"], default="high", text="medium",
+                                                 format="{id}#{level}")))
+    urllib.request.urlopen = opener(EFFORT_ROWS)
+    got, pinned, error = models.provider_catalog("eff")
+    by_id = {m["id"]: m for m in got}
+    assert error is None and [m["id"] for m in got] == ["vendor/opus", "vendor/both", "vendor/or", "vendor/plain"], got
+    assert by_id["vendor/opus"]["efforts"] == ["low", "medium", "high"], by_id["vendor/opus"]
+    assert by_id["vendor/opus"]["effortsDefault"] == "high" and by_id["vendor/opus"]["value"] == "runner/vendor/opus", by_id["vendor/opus"]
+    assert by_id["vendor/both"]["efforts"] == ["low", "medium", "high"], "reasoning_effort counts too"
+    assert by_id["vendor/or"]["efforts"] == ["none", "low", "medium", "high"], "a row's own list wins"
+    assert "efforts" not in by_id["vendor/plain"], "a row without a reasoning parameter has no levels"
+
+    # The default comes down to a level the row lists; no default configured: no level.
+    llm.CONFIG.write_text(json.dumps(effort_spec(levels=["low", "medium", "high"], default="xhigh", format="{id}@{level}")))
+    got, _, error = models.provider_catalog("eff")  # from the six-hour cache: no second request
+    by_id = {m["id"]: m for m in got}
+    assert error is None and by_id["vendor/opus"]["effortsDefault"] == "high", by_id["vendor/opus"]
+    assert by_id["vendor/or"]["effortsDefault"] == "high", by_id["vendor/or"]
+    llm.CONFIG.write_text(json.dumps(effort_spec(levels=["low", "medium"])))
+    got, _, error = models.provider_catalog("eff")
+    by_id = {m["id"]: m for m in got}
+    assert by_id["vendor/opus"]["efforts"] == ["low", "medium"] and by_id["vendor/opus"]["effortsDefault"] is None, by_id["vendor/opus"]
+    assert models.nearest_effort(["low", "medium", "high"], "xhigh") == "high"
+    assert models.nearest_effort(["medium", "high"], "low") == "medium", "nothing lower: the lowest listed"
+    assert models.nearest_effort(["low", "medium", "high"], "none") == "low"
+    assert models.nearest_effort([], "high") is None and models.nearest_effort(["low"], None) is None
+
     # ---- providers(): every declared provider in config order, a broken entry included, never a raise
     llm.CONFIG.write_text(json.dumps({"providers": {
         "bee": {"label": "Bee", "kind": "anthropic", "baseUrl": "https://b.example"},
@@ -292,9 +333,9 @@ try:
             "gw": {"label": "Gateway", "command": ["gw", "run", "--model", "{model}"]}}}))
         got = run_main({})
         assert set(got) == {"claude", "codex", "harness", "harnessName", "harnesses", "providers", "provider",
-                            "providerModels", "providerError", "pinned"}, sorted(got)
+                            "providerModels", "providerError", "pinned", "reasoning"}, sorted(got)
         assert got["provider"] is None and got["providers"] == [] and got["providerModels"] == [], got
-        assert got["providerError"] is None and got["pinned"] == [], got
+        assert got["providerError"] is None and got["pinned"] == [] and got["reasoning"] is None, got
         assert got["harnessName"] == "gw" and got["harness"] == [], got
         assert [h["name"] for h in got["harnesses"]] == ["claude", "gw"], got["harnesses"]
         assert [m["value"] for m in got["claude"]] == ["opus"] and got["codex"] == [], got
@@ -345,6 +386,17 @@ try:
         got = run_main({})
         assert [m["id"] for m in got["providerModels"]] == ["a/b"] and got["pinned"] == ["a/b"], got
         assert got["providerModels"][0]["price"] == [7.0, 8.0], got
+
+        # The active provider's reasoning settings reach the panel, which puts the level inside the model id.
+        llm.CONFIG.write_text(json.dumps({
+            "harness": "gw",
+            "harnesses": {"gw": {"label": "Gateway", "command": ["gw", "run", "--model", "{model}"]}},
+            "providers": {"eff": {**EFFORT, "reasoning": {"levels": ["low", "medium", "high"], "default": "high",
+                                                          "text": "medium", "format": "{id}#{level}"}}}}))
+        got = run_main({})
+        assert got["provider"] == "eff" and got["reasoning"] == {"levels": ["low", "medium", "high"], "default": "high",
+                                                                 "text": "medium", "format": "{id}#{level}"}, got
+        assert "efforts" in got["providerModels"][0] and got["providerModels"][0]["value"] == "runner/vendor/opus", got
 
         # The merged harness-profile path: a profile that still names a provider fills `harness` from it, and the
         # active provider reads the same cached catalog: no second request.

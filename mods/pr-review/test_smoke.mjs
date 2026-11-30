@@ -2203,6 +2203,63 @@ frame("models: the provider's full catalog", () => R.renderModels(cx));
   S.overlays.length = 0; v.command("models:search:sonnet", cx);
   assert.equal(S.overlays[0]?.props?.query, "sonnet", "the script's search still travels in the props");
 }
+// ---- reasoning effort: the control beside the model, the level inside the id a run receives, and the text pass's level
+{
+  const BASE = "aircall-llmgateway/anthropic/claude-opus-5-5", PLAIN = "aircall-llmgateway/openai/plain";
+  const was = { models: S.store.get("review.models"), provider: S.store.get("review.provider"), model: S.store.get("review.model"),
+    effort: S.store.get("review.effort"), runs: S.runs, exec: S.exec };
+  const v = await open({ ...PR2, analysis: fx("analysis.json"), findings: fx("findings.json") });
+  const execs = [];
+  S.runs = []; S.exec = async (cmd, args = []) => { execs.push([cmd, args]); return { code: 0, stdout: "", stderr: "" }; };
+  const reasoning = { levels: ["low", "medium", "high"], default: "high", text: "medium", format: "{id}#{level}" };
+  S.store.set("review.models", { default: { provider: "gateway", providers: [{ name: "gateway", label: "Public gateway", kind: "openai" }], reasoning,
+    providerModels: [{ value: BASE, id: "anthropic/claude-opus-5-5", label: "Opus 5.5", description: "Public gateway", price: [4, 20], efforts: ["low", "medium", "high"], effortsDefault: "high" },
+      { value: PLAIN, id: "openai/plain", label: "Plain", description: "Public gateway", price: [1, 2] }], pinned: [] } });
+  S.store.set("review.provider", "gateway"); S.store.set("review.model", BASE); S.store.delete("review.effort");
+  const reviewReq = async () => {
+    const dir = v.prSel; v.worktree = { path: "/h/w", head: "abc" }; v.prSel = { ...dir, headSha: "abc" }; execs.length = 0;
+    v.runReviewer("claude", cx); await settle();
+    const call = execs.find(([cmd, args]) => cmd === "sh" && String(args?.[2] ?? "").endsWith("reviewers.py"));
+    assert.ok(call, `the reviewer was started (${v.note ?? "no note"})`); v.prSel = dir;
+    return JSON.parse(call[1][3]);
+  };
+  try {
+    S.ids = new Set(); S.texts = new Set();
+    draw(v, "effort: the model lists levels, so the control is there");
+    assert.ok(S.ids.has("rv-effort") && S.texts.has("High effort"), "the control shows the provider's default level");
+    S.overlays.length = 0; S.runs = []; click("rv-effort", "effort menu");
+    const menu = S.overlays.find((o) => o.props?.key === "effort");
+    assert.deepEqual(menu?.props.items.map((x) => x[0]), ["Low", "Medium", "✓ High"], "the model's levels, the default ticked");
+    overlays("effort menu"); click("rv-cm-2", "high"); assert.deepEqual(S.runs.at(-1), ["pr-review.effort:high"], "a click picks the level");
+    v.command("effort:high", cx);
+    let req = await reviewReq();
+    assert.equal(req.model, `${BASE}#high`, "the runner receives the level inside the id");
+    assert.equal(req.textModel, `${BASE}#medium`, "the prose pass gets its own text level");
+    v.command("effort:low", cx);
+    req = await reviewReq();
+    assert.deepEqual([req.model, req.textModel], [`${BASE}#low`, `${BASE}#medium`], "another level is another id; the text pass keeps its level");
+    // A model the catalog gives no levels: no control, and the id goes through as it is.
+    S.store.set("review.model", PLAIN); S.ids = new Set();
+    draw(v, "effort: a model without levels");
+    assert.ok(!S.ids.has("rv-effort"), "no control without levels");
+    req = await reviewReq();
+    assert.deepEqual([req.model, req.textModel], [PLAIN, undefined], "no level, no text level");
+    // A provider that encodes no level: no control either, even when a row lists levels.
+    S.store.set("review.models", { default: { provider: "gateway", providers: [{ name: "gateway", label: "Public gateway", kind: "openai" }], reasoning: { levels: ["low", "high"], default: "high" },
+      providerModels: [{ value: BASE, id: "anthropic/claude-opus-5-5", label: "Opus 5.5", efforts: ["low", "high"], effortsDefault: "high" }], pinned: [] } });
+    S.store.set("review.model", BASE); S.ids = new Set();
+    draw(v, "effort: no format, no control");
+    assert.ok(!S.ids.has("rv-effort"), "no control without a format");
+    req = await reviewReq();
+    assert.equal(req.model, BASE, "without a format the id carries no level");
+  } finally {
+    S.exec = was.exec; S.runs = was.runs;
+    for (const [k, val] of [["review.models", was.models], ["review.provider", was.provider], ["review.model", was.model], ["review.effort", was.effort]]) {
+      if (val === undefined) S.store.delete(k); else S.store.set(k, val);
+    }
+  }
+}
+
 // A checkout marker whose spawn never cleared it (a reload during the checkout, or a throw): makeWorktree returned at
 // its top for ever, so a queued reviewer never started and every poll set the same note and repainted. Past the
 // watchdog it gets one fresh attempt and one note; a fresh marker still waits, and a repeated note is drawn once.

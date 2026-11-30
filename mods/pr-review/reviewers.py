@@ -2,7 +2,9 @@
 """Automated reviewers for the review layout: Claude's /code-review, Claude's /security-review, `codex review`.
 
 argv[1]: JSON {kind: "claude"|"security"|"codex", url, number, context ({id, env}: the PR's), model (a Claude
-model or alias from models.py; haiku runs as sonnet, llm.code_model), codexModel (a Codex slug from models.py; none: Codex's default), worktree (a detached checkout of the PR head, worktree.py), base (the PR's base branch),
+model or alias from models.py; haiku runs as sonnet, llm.code_model), textModel (the id for a review turned from text,
+when the provider encodes a reasoning level; absent: the run's model on a harness, haiku on the built-in),
+codexModel (a Codex slug from models.py; none: Codex's default), worktree (a detached checkout of the PR head, worktree.py), base (the PR's base branch),
 head (sha), level (code-review effort: low|medium|high), file (pr-data/findings/<url hash>.json)}.
 Runs the reviewer read-only in the worktree (Claude: Read/Grep/Glob/Agent and read-only git/gh Bash only, no edits;
 Codex: codex_args()), turns its answer into findings {id, reviewer, file, line, end, severity, title,
@@ -659,9 +661,10 @@ def scope(raw, kind):
 
 def from_text(text, req, meta):
     """A review written as text turned into findings by a cheap pass in the PR's context, on the run's model when a
-    runner is configured (Haiku on the built-in Claude Code runner); its cost joins meta."""
+    runner is configured (Haiku on the built-in Claude Code runner). A provider that encodes reasoning levels sends the
+    text level as req["textModel"] (review.js textModel); its cost joins meta."""
     m = {}
-    model = req["model"] if llm.harness() else "haiku"
+    model = req.get("textModel") or (req["model"] if llm.harness() else "haiku")
     answer = llm.claude(FEATURE[req["kind"]], "Turn this code review into findings. Keep its wording; do not add findings.\n\n"
                         + text[-60000:] + ASK_PLAIN, context=req.get("context"), model=model, schema=PLAIN_FINDINGS, budget=0.3,
                         timeout=300, meta=m)

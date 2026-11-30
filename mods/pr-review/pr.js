@@ -1537,6 +1537,41 @@ export function recommendModel(kind, data = {}) {
 // One class up or down from `tier` for code, never to Haiku: {up, down} (null at the end).
 export const tierSteps = (tier) => ({ up: tier === "sonnet" ? "opus" : null, down: tier === "opus" ? "sonnet" : null });
 
+// ---- reasoning effort: the level a provider's runner takes inside the model id ("…/claude-opus-5-5#high")
+// The levels a runner may know, lowest first: what "one step down" and "the nearest lower" follow. A provider's list
+// and a catalog's supported_efforts are read in this order too.
+export const EFFORT_RANK = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const effortRank = (level) => EFFORT_RANK.indexOf(String(level ?? ""));
+// The level a model offers nearest to `want`: `want` itself, else the highest one listed below it, else the lowest
+// listed (nothing is below "none"). No list, or no level wanted: null, and the model runs without one.
+export function nearestEffort(levels, want) {
+  const list = (Array.isArray(levels) ? levels : []).filter((x) => typeof x === "string" && x);
+  if (!list.length || typeof want !== "string" || !want) return null;
+  if (list.includes(want)) return want;
+  const w = effortRank(want);
+  if (w < 0) return list[0]; // a word not in the order: no level is known to be below it
+  const lower = list.filter((x) => effortRank(x) >= 0 && effortRank(x) < w);
+  return lower.length ? lower.reduce((a, b) => (effortRank(b) > effortRank(a) ? b : a)) : list[0];
+}
+// A model id as the runner receives it: the provider's format, with {id} and {level} filled in. No format, or no
+// level: the id unchanged (the level is not encoded, and the model runs at the runner's own default).
+export function withEffort(id, level, format) {
+  if (!id || !level || typeof format !== "string" || !format) return id;
+  return format.replace(/\{id\}/g, id).replace(/\{level\}/g, level);
+}
+// The id for a text-only pass (triage, a review's prose turned into findings): the reasoning spec's `text` level, else
+// one step below its `default`. No level to give, or no format: the id unchanged.
+export function textModel(id, spec = {}, levels = []) {
+  const list = (Array.isArray(levels) ? levels : []).filter((x) => typeof x === "string" && x);
+  const format = spec?.format;
+  if (!list.length || typeof format !== "string" || !format) return id;
+  const base = spec?.default ? nearestEffort(list, spec.default) : null;
+  const text = spec?.text ? nearestEffort(list, spec.text) : null;
+  if (text) return withEffort(id, text, format);
+  if (!base) return id;
+  return withEffort(id, list[Math.max(0, list.indexOf(base) - 1)], format);
+}
+
 // ---- Resilience (reviewers.py kind "resilience", block `resilience` in the findings file): the model gives facts at
 // their lines; the ladders, budgets, blockers and the sentence on top are computed here, the same way every time.
 

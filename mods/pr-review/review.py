@@ -13,7 +13,7 @@ from the checkout's CLAUDE.md/AGENTS.md/CONTRIBUTING.md/.github instructions/ADR
 architecture picture, the blast radius (upstream candidates from git grep), an optional picture per layer, the inventory of
 what the PR adds (components, with owners from CODEOWNERS). Security: the findings it sees; zones, access and the threat
 model are the security reviewer's (reviewers.py). finish() links
-requirements, findings and the picture and sets each finding's severity from the fixed scale. Writes {source, model, model_id, hunks, answer, cut,
+requirements, findings and the picture and sets each finding's severity from the fixed scale. Writes {source, model, model_id, effortFallback (a reasoning level the runner did not know, llm.py), hunks, answer, cut,
 cost, usage ({input, output, cache_read, cache_write} tokens of all passes), ms, budget, task, head (the request's: the PR head
 the diff is of, or null), generated} to `out` and `latest`; `status` holds {busy, pid, started} while it runs, then
 {done} or {error}. Every call goes to the optional usage ledger (llm.py). Texts are in the configured language. Exit 1 with the reason on stderr.
@@ -1228,6 +1228,7 @@ def main(req):
     finish(answer, wt if tools else None, {h["alias"]: h["path"] for h in (req["full"] if prev else hunks)}, None if prev else changed_lines(hunks))
     cost = sum(m.get("cost") or 0 for m in metas) if any(m.get("cost") is not None for m in metas) else None
     result = {"source": req.get("source") or req.get("pr"), "model": model, "model_id": next((m["model_id"] for m in metas if m.get("model_id")), model),
+              "effortFallback": next((m["effortFallback"] for m in metas if m.get("effortFallback")), None),
               "hunks": out_hunks, "answer": answer, "incremental": req.get("since") if prev else None, "cut": [], "scope": scope,
               "cost": cost, "usage": {k: sum((m.get("usage") or {}).get(k) or 0 for m in metas) for k in ("input", "output", "cache_read", "cache_write")},
               "ms": sum(m.get("ms") or 0 for m in metas), "budget": cap,

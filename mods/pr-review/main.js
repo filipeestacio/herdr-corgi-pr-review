@@ -31,7 +31,7 @@ import { setupBanner, renderSetup, loadSetup, runSetup, openUrl, readConfig } fr
 import { chip, PRIORITY_TIP, layoutPump } from "./stack.js";
 import { panelState, bodyTab, DONE_DAYS, diffTooLarge, filesToDiff, isOpenPr, byState, listRows, riskSignal, progressText, pendingText, rowMarks, mineGroups, progressRows, removedText, withPick, openSig, panelShown, byRef, fileRisk, leftNow, wrapCode, codeCols, sliceSpans, markLabel, textW, panelButtons, panelHit, panelPress, PANEL_EDGE, spaceFolders, headBranch, spaceBranches, branchPrQuery, branchPrs, spaceOrder, focusedPr, spaceEmpty, worktreePrs, findingsShort } from "./views.js";
 import { keepLast, dragPath, miniRowPx } from "./views.js"; // every cache has a limit; a file head's path to drag; the chip's own row
-import { ReviewMode, startReview, startExplore, saveKey, flowCard, modelPills, modelLabel, currentModel, renderReviews, renderModels, renderAgentBar, renderKeys, renderCardMenu, renderMini, miniModel, resumeMini, initModelsState } from "./review.js";
+import { ReviewMode, startReview, startExplore, saveKey, flowCard, modelPills, modelLabel, textModel, renderReviews, renderModels, renderAgentBar, renderKeys, renderCardMenu, renderMini, miniModel, resumeMini, initModelsState } from "./review.js";
 import { highlightJob, highlightStep, langOf, firstLineOf, colors, renderLine, editorSyntax } from "./syntax.js";
 import { TYPE } from "./views.js"; // the text sizes (U34)
 import { editorLink, editorCommand, startOpen, setEditors } from "./editor-view.js"; // "Open in <Editor>"
@@ -1280,7 +1280,7 @@ export default class PrReview extends View {
       state: p.state, chips: this.triage.get(p.url).chips, hint: this.triage.get(p.url).why }));
     this.triaging = true;
     cx.spawn(async (cx) => {
-      const r = await exec("python3", [`${appHome()}/mods/pr-review/triage.py`, JSON.stringify({ items, out: triageFile(), model: currentModel() })], { timeout: 400000 }).catch((e) => ({ code: 1, stderr: String(e) }));
+      const r = await exec("python3", [`${appHome()}/mods/pr-review/triage.py`, JSON.stringify({ items, out: triageFile(), model: textModel() })], { timeout: 400000 }).catch((e) => ({ code: 1, stderr: String(e) }));
       this.triaging = false;
       if (r.code !== 0) this.note = `Could not triage: ${r.stderr.trim().slice(0, 200)}`;
       this.loadTriage(cx); cx.notify();

@@ -27,7 +27,7 @@ import { mdParts, mdJoin, mdHead, mdLines, codeStats } from "./markdown.js"; // 
 import { highlightJob, highlightStep, highlightLines, langOf, firstLineOf, colors, renderLine, refAt } from "./syntax.js";
 import { lookup, warm, contents, where, setTrusted } from "./defs.js";
 import { recommendModel, tierSteps } from "./pr.js";
-import { diffRows, hunksOf, selection, uiLine, lineKey, rangeOf, MODELS, tierOf, codeModel, priceOf, reviewRequest, mapReview, suspectComment, stepKey, fileRows, fileTree, atLine, splitPatch, withSecurity, securityStart } from "./pr.js";
+import { diffRows, hunksOf, selection, uiLine, lineKey, rangeOf, MODELS, tierOf, codeModel, priceOf, reviewRequest, mapReview, suspectComment, stepKey, fileRows, fileTree, atLine, splitPatch, withSecurity, securityStart, nearestEffort, withEffort, textModel as textModelOf } from "./pr.js";
 import { ghTarget, lowValue, markReviewed, sinceBase, verifyCandidates, applyVerification, blastArch, preMergeChecks, mergeBlockers, triageOf, cloneRootsFor, clonesDoc, withClone, headMoved, checkoutAbandoned } from "./pr.js";
 import { diffLines, inDiff, ghReview, lineThreads, suggestionBlock, buildReview, layoutPlan, specElements, diagramsState, codeOf, isStale } from "./pr.js";
 import { wheelStep, foldOnOpen, allocate, recenter, hsVisible, pastTop } from "./views.js";
@@ -135,16 +135,20 @@ const TOUCH_MS = 5 * 60000; // a review's "last touched" on file may be this old
 // At least Sonnet (pr.js codeModel): every use reads or judges code, which Haiku is too weak for.
 // A stored pick that the configured list no longer holds (the list changed) falls back to its first model, never to a
 // stale id the runner would reject. A provider that lists nothing has no model to fall back to.
+// A provider may put the reasoning level inside the id ("…/claude-opus-5-5#high", pr.js withEffort): the id this returns
+// is the one the runner receives, while shared "review.model" keeps the picker's plain value.
 const model = () => {
   const m = shared("review.model");
-  if (providerNow()) {
-    const list = providerChoices();
-    return typeof m === "string" && list.some((c) => c.value === m) ? m : list[0]?.value ?? "";
-  }
+  if (providerNow()) return encodedModel(modelPick());
   const h = harnessChoices();
   if (h.length) return typeof m === "string" && h.some((c) => c.value === m) ? m : h[0].value;
   if (harnessNow() !== "claude") return typeof m === "string" ? m : "";
   return codeModel(typeof m === "string" && m ? m : "sonnet");
+};
+// The picker's value: the stored one while the active list holds it, else the first model listed ("" when none).
+const modelPick = () => {
+  const m = shared("review.model"), list = providerChoices();
+  return typeof m === "string" && list.some((c) => c.value === m) ? m : list[0]?.value ?? "";
 };
 // The models the CLIs offer per context ({at, claude, codex}, models.py), shared so the Reviews popup sees them too;
 // pr-data/models.json keeps them across restarts.
@@ -152,8 +156,10 @@ const modelsFile = () => `${appHome()}/pr-data/models.json`;
 // A run writes its output beside its status file: a failure that never reached the status is still readable.
 const runLog = (status) => String(status).replace(/\.status$/, "") + ".log";
 const modelsDoc = () => shared("review.models") ?? {};
-// A model's name as its CLI calls it ("Opus 5.5"), else the class label, else the value itself.
-export const modelLabel = (m) => Object.values(modelsDoc()).flatMap((d) => [...(d?.providerModels ?? []), ...(d?.harness ?? []), ...(d?.claude ?? [])]).find((x) => x.value === m)?.label ?? MODELS[m]?.label ?? m;
+// A model's name as its CLI calls it ("Opus 5.5"), else the class label, else the value itself. A provider model named
+// by its encoded id (with its level) shows the name of the entry it belongs to.
+export const modelLabel = (m) => (providerNow() ? entryFor(m)?.label : null)
+  ?? Object.values(modelsDoc()).flatMap((d) => [...(d?.providerModels ?? []), ...(d?.harness ?? []), ...(d?.claude ?? [])]).find((x) => x.value === m)?.label ?? MODELS[m]?.label ?? m;
 // Codex's models (one login for every context): from whichever context asked last.
 const codexChoices = () => Object.values(modelsDoc()).map((d) => d?.codex ?? []).find((l) => l.length) ?? [];
 // A configured harness's models (models.py): the ones pr-review.config.json lists, whatever CLI they belong to.
@@ -167,7 +173,6 @@ const harnessNow = () => {
 };
 const harnessLabelOf = (name) => harnessDocs().find((h) => h.name === name)?.label ?? name;
 export const harnessLabel = () => harnessLabelOf(harnessNow());
-export const currentModel = () => model(); // the model the review row picked, for another module that runs a call (triage)
 // The providers pr-review.config.json declares (models.py), in its order: [{name, label, kind}].
 const providerDocs = () => Object.values(modelsDoc()).map((d) => d?.providers).find((l) => Array.isArray(l) && l.length) ?? [];
 // The provider the last listing was for, or the one the person picked in the bar (shared "review.provider").
@@ -185,6 +190,35 @@ const providerChoices = () => {
   if (!now) return docs.map((d) => d.providerModels).find((l) => l.length) ?? [];
   return docs.find((d) => d.provider === now)?.providerModels ?? [];
 };
+// The active provider's reasoning settings (models.py `reasoning`): {levels, default, text, format} or null. The levels
+// are the fallback when a catalog row publishes none; `format` is how a level travels inside the model id.
+const reasoningSpec = () => {
+  const now = providerNow(), docs = Object.values(modelsDoc()).filter((d) => Array.isArray(d?.providerModels));
+  const d = (now ? docs.find((x) => x.provider === now) : null) ?? docs[0];
+  return d?.reasoning && typeof d.reasoning === "object" ? d.reasoning : null;
+};
+// The picker entry a plain value or an encoded id belongs to (null: no provider entry). An encoded id is matched through
+// the provider's format, at any level the entry lists, so labels and prices survive the level inside the id.
+const entryFor = (m) => {
+  const list = providerChoices(), hit = list.find((c) => c.value === m);
+  if (hit || typeof m !== "string") return hit ?? null;
+  const format = reasoningSpec()?.format;
+  if (typeof format !== "string" || !format) return null;
+  return list.find((c) => (Array.isArray(c.efforts) ? c.efforts : []).some((l) => withEffort(c.value, l, format) === m)) ?? null;
+};
+// The level a review runs an entry at: the one the person picked (shared "review.effort"), else the provider's default,
+// else the entry's own — brought to a level the model lists (pr.js nearestEffort). null when it lists none.
+const effortOf = (entry) => nearestEffort(entry?.efforts, shared("review.effort") ?? reasoningSpec()?.default ?? entry?.effortsDefault ?? null);
+const effortsNow = () => { const e = entryFor(modelPick()); return Array.isArray(e?.efforts) ? e.efforts : []; };
+// A picker value as the runner receives it, with the level inside the id when the provider's format carries one.
+const encodedModel = (value) => {
+  if (!value || !providerNow()) return value;
+  const entry = entryFor(value), spec = reasoningSpec();
+  return withEffort(value, effortOf(entry), spec?.format);
+};
+// The model for a text-only pass (triage, a review's prose turned into findings): the provider's `text` level, else one
+// step below its `default` (pr.js textModel). The same value when no level is encoded.
+export const textModel = () => textModelOf(modelPick(), reasoningSpec(), effortsNow());
 // The provider menu: one row per declared provider, ticked on the active one.
 const providerMenuItems = () => providerDocs()
   .map((p) => [`${p.name === providerNow() ? "✓ " : ""}${p.label}`, false, `provider:${p.name}`]);
@@ -223,7 +257,7 @@ const resolvedOf = (m) => Object.values(modelsDoc()).flatMap((d) => d?.claude ??
 const harnessPrice = (m) => Object.values(modelsDoc()).flatMap((d) => d?.harness ?? []).find((c) => c.value === m)?.price ?? null;
 // A provider model's price comes only from the active provider's entry (models.py, which folds in priceOverrides):
 // undefined when no provider is active (the harness and Claude tables answer), null when the entry names no price.
-const providerPrice = (m) => providerNow() ? (providerChoices().find((c) => c.value === m)?.price ?? null) : undefined;
+const providerPrice = (m) => (providerNow() ? (entryFor(m)?.price ?? null) : undefined);
 const priceText = (m) => {
   const pp = providerPrice(m);
   if (pp !== undefined) return pp ? `$${pp[0]} / $${pp[1]} per MTok` : "price not reported";
@@ -255,9 +289,9 @@ const harnessMenuItems = () => harnessDocs()
 // A provider's menu holds its pinned models only, then one row for the searchable full catalog.
 const modelMenuItems = (ctx, m, estimate) => {
   if (providerNow()) {
-    const list = providerChoices(), pinned = providerPinnedIds();
+    const list = providerChoices(), pinned = providerPinnedIds(), cur = entryFor(m)?.value ?? m;
     const rows = pinnedFirst(list, pinned).filter((c) => pinned.some((id) => id === c.id || id === c.value))
-      .map((c) => [`${c.value === m ? "✓ " : ""}${c.label} · ${priceText(c.value)} · ${estimate(c.value)}`, false, `model:${c.value}`]);
+      .map((c) => [`${c.value === cur ? "✓ " : ""}${c.label} · ${priceText(c.value)} · ${estimate(c.value)}`, false, `model:${c.value}`]);
     if (list.length > rows.length) rows.push([`All ${list.length} ${list.length === 1 ? "model" : "models"}…`, false, "models:all"]);
     return rows;
   }
@@ -610,9 +644,9 @@ const button = (t, label, border, color) => div().w(BTN).h(28).flex_none().flex(
 // its family's newest), else the three classes.
 export const modelPills = (t, id) => {
   if (providerNow()) {
-    const list = modelChoices(null).slice(0, 6); // the provider branch ignores the context id
+    const list = modelChoices(null).slice(0, 6), cur = entryFor(model())?.value; // the provider branch ignores the context id
     return h_flex().gap(4).flex_wrap().children(list.map((c, k) =>
-      pill(`${id}-p${k}`, t, c.label, () => setShared("review.model", c.value), model() === c.value).tooltip(`Use ${c.label} for the AI calls`)));
+      pill(`${id}-p${k}`, t, c.label, () => setShared("review.model", c.value), cur === c.value).tooltip(`Use ${c.label} for the AI calls`)));
   }
   const seen = new Map();
   for (const c of Object.values(modelsDoc()).flatMap((d) => d?.claude ?? [])) if (!c.value.startsWith("claude-") && tierOf(c.value) !== "haiku" && !seen.has(c.value)) seen.set(c.value, c.label);
@@ -815,6 +849,7 @@ export const ReviewMode = {
     else if (name === "open-gh") { if (this.prSel?.url) openUrl(this.prSel.url); }
     else if (name === "impact") this.impactCommand(arg, cx); // the Impact section: impact (Find callers), impact:list, impact:<path>:<line> (a card's click)
     else if (name === "model") { if (arg) setShared("review.model", codeModel(arg)); }
+    else if (name === "effort") { if (arg) setShared("review.effort", arg); } // effort:<level>: the reasoning level picked in the row
     else if (name === "harness") this.pickHarness(arg, cx); // harness:<name>: the harness picked in the bar
     else if (name === "provider") this.pickProvider(arg, cx); // provider:<name>: the provider picked in the bar
     else if (name === "menu") { // menu:models | menu:providers | menu:harnesses: the same rows as the controls (an overlay for a demo or a script)
@@ -1193,7 +1228,8 @@ export const ReviewMode = {
     const back = resumeFields(p.ui);
     if (!back) return;
     Object.assign(this, back.fields);
-    if (back.model && codeModel(back.model) !== shared("review.model")) setShared("review.model", codeModel(back.model));
+    const backModel = back.model ? entryFor(back.model)?.value ?? back.model : null; // a saved encoded id comes back plain
+    if (backModel && codeModel(backModel) !== shared("review.model")) setShared("review.model", codeModel(backModel));
     if (back.values !== undefined && back.values !== valuesOn()) setShared("review.values", back.values);
     this.pendingScroll = back.scroll;
   },
@@ -1226,7 +1262,7 @@ export const ReviewMode = {
 
   uiState() {
     return { tab: this.tab, fileFocus: this.fileFocus ?? null, focusHunk: this.focusHunk ?? null, cur: this.cur, order: this.order,
-      fsel: this.fsel ?? null, page: this.page ?? null, model: model(), values: valuesOn() };
+      fsel: this.fsel ?? null, page: this.page ?? null, model: entryFor(model())?.value ?? model(), values: valuesOn() };
   },
 
   // Saves where you are a second after it last changed (render calls this; no timer runs while nothing changes).
@@ -1498,6 +1534,7 @@ export const ReviewMode = {
       ...extra(`In no step (${left.filter((h) => !cut.has(h.alias)).length} hunks)`, exact ? "The model put these hunks in no step." : "New since the analysis.", left.filter((h) => !cut.has(h.alias))));
     for (const s of r.steps) s.stale = s.hunks.length > 0 && !s.hunks.some((id) => this.byId.has(id));
     return withSecurity({ ...r, exact, diagrams: saved.diagrams ?? null, cost: saved.cost, ms: saved.ms, budget: saved.budget, model: saved.model, model_id: saved.model_id, generated: saved.generated, head: saved.head ?? null, cut: saved.cut ?? [], task: saved.task ?? {},
+      effortFallback: saved.effortFallback ?? null,
       incremental: saved.incremental ?? null, scope: saved.scope ?? null, usage: saved.usage ?? null }, this.find.loaded === this.prSel?.url ? this.find.security : null, this.ctx, this.worktree?.head ?? this.head); // scope.checked and usage: newer analyses only
   },
 
@@ -1748,8 +1785,12 @@ export const ReviewMode = {
     }
     // Codex on someone else's PR in Restricted Mode: asked once per PR (the note says what the run may do), the next click runs it.
     if (kind === "codex" && !this.trustedPr(pr) && this.codexAsked !== pr.url) { this.codexAsked = pr.url; this.note = TH.CODEX_ASK; return cx.notify(); }
-    const req = { kind, url: pr.url, number: pr.number, context: this.ctxReq(), model: use ?? model(), codexModel: shared("review.codexModel") || null, worktree: w.path, base: pr.base ?? "main",
+    const req = { kind, url: pr.url, number: pr.number, context: this.ctxReq(), model: use ? encodedModel(String(use)) : model(), codexModel: shared("review.codexModel") || null, worktree: w.path, base: pr.base ?? "main",
       head: w.head, level: "medium", file: `${findDir()}/${hash(pr.url)}.json`, ...(auto ? { auto } : {}) };
+    // The prose pass (a review that answered in text) uses the text level, from the same reasoning settings (pr.js
+    // textModel): Python would have to rebuild the id otherwise. Absent: it keeps its own cheap rule.
+    const text = textModel();
+    if (text && text !== modelPick()) req.textModel = text;
     this.find.runs[kind] = { state: "running", busy: true, started: new Date().toISOString(), scope: null, error: null, head: w.head, ...(auto ? { auto } : {}) };
     setShared("review.reviewers", { ...this.find.runs });
     const log = `${findDir()}/${hash(pr.url)}.${kind}.log`; // a reviewer's own output, for a run that ends without a state
@@ -4095,6 +4136,14 @@ export const ReviewMode = {
     const modelText = this.aiBusy ? `${modelLabel(this.aiBusy.model)} analyzing…` : !modelMenu.length ? "No models" : m ? modelLabel(m) : "Choose a model"; // without the analysis' cost: the Overview's total says it by run, the menu estimates the next one
     const provider = providerNow(), perr = providerErrors().join(" ");
     const modelTip = `Pick the model for the AI analysis; each option shows its cost estimate${provider ? `. The models come from ${providerLabel()}` : ""}.${perr ? ` ${perr}` : ""}`;
+    // The reasoning level, beside the model: only a provider whose format carries one offers it, and only while the
+    // model lists levels. It is the default for the analysis and the reviewers; a text pass uses its own (textModel).
+    const efforts = effortsNow(), effort = effortOf(entryFor(modelPick())), effortFormat = reasoningSpec()?.format;
+    const effortCtl = efforts.length > 0 && typeof effortFormat === "string" && effortFormat
+      ? link("rv-effort", h_flex().gap(4).child(effort ? `${cap(effort)} effort` : "Default effort").child("▾"),
+        menu("effort", efforts.map((l) => [`${l === effort ? "✓ " : ""}${cap(l)}`, false, `effort:${l}`]), 210))
+        .tooltip(`How hard the model thinks before it answers${effort ? `: ${cap(effort)}` : ""}. The analysis and the reviewers run at this level; triage and a review's prose turned into findings use the text level.`)
+      : null;
     const noModelTip = perr || (provider
       ? `${providerLabel()} lists no models, so there is nothing to pick. Choose another provider, or add models for it in pr-review.config.json.`
       : "The profile lists no models, and \"models\" in pr-review.config.json (a shortlist, a provider or a command) decides which ones it offers.");
@@ -4113,6 +4162,7 @@ export const ReviewMode = {
         menu("models", modelMenu, 470)).tooltip(modelTip).accessibility_label("Model")))
       .when(!modelMenu.length, (e) => e.child(div().id("rv-model").flex_none().px(6).h(28).flex().items_center().gap(4).tooltip(noModelTip).accessibility_label("Model")
         .child(this.aiBusy ? div().child(SPIN[0]).frames(SPIN, 90) : div()).child(modelText)))
+      .when(Boolean(effortCtl), (e) => e.child(effortCtl).child(sep()))
       .when(!onPage, (e) => e.child(sep())
       .child(h_flex().gap(10).items_center().child(link("rv-diffmode", div().child(this.diffMode() === "split" ? "Side by side" : "Unified"), () => setShared("review.diff", this.diffMode() === "split" ? "unified" : "split"))
         .tooltip(`The diff ${this.diffMode() === "split" ? "shows the old and the new lines side by side" : "shows old and new lines in one column"}. Click to switch; your choice is kept.`)).child(sep())
@@ -6068,8 +6118,8 @@ export const ReviewMode = {
   runTier(kind) {
     if (noRunModel()) return null; // a provider that lists no models has no tier to run on, and no price
     const r = { ...recommendModel(kind, this.runFacts()), chosen: this.deep.runModels?.[`${this.deepKey()}|${kind}`] ?? null };
-    const h = providerNow() ? providerChoices() : harnessChoices();
-    return h.length && !h.some((c) => c.value === r.chosen) ? { ...r, chosen: model() } : r; // a provider or harness needs a model id, not a class
+    const h = providerNow() ? providerChoices() : harnessChoices(), chosen = entryFor(r.chosen)?.value ?? r.chosen;
+    return h.length && !h.some((c) => c.value === chosen) ? { ...r, chosen: model() } : r; // a provider or harness needs a model id, not a class
   },
   // What a run of this kind costs on a class: the last run's cost scaled by the classes' output prices, else its cap.
   // ponytail: one past run as the measure; a mean over runs when there are several kinds of PRs to compare.
@@ -6100,12 +6150,13 @@ export const ReviewMode = {
       ? modelChoices(this.ctxId()).map((c) => ({ value: c.value, label: c.label, tip: c.description ? `${c.description}: ${c.value}` : c.value }))
       : [["up", steps.up], ["down", steps.down]].filter(([, x]) => x).map(([dir, x]) => ({ value: x, label: MODELS[x]?.label ?? x, tip: dir === "up" ? "A larger model: slower and dearer, better at long and subtle code" : "A smaller model: faster and cheaper" }));
     const choose = (to, cx) => { const k = `${this.deepKey()}|${kind}`; this.offerMenu = null; this.updateDeep(cx, (d) => ({ ...d, runModels: { ...(d.runModels ?? {}), [k]: to === r.tier ? null : to } })); cx.notify(); };
+    const cur = entryFor(tier)?.value ?? tier;
     return h_flex().id(`rv-offer-${kind}`).w_full().min_w(0).gap(8).items_center().flex_wrap().text_size(TYPE.body)
       .child(div().w_full().min_w(0).whitespace_normal().child(r.chosen && r.chosen !== r.tier ? `${NAME[kind]}: ${label(tier)}, your choice; ${label(r.tier)} is recommended because ${r.why}.` : `${NAME[kind]}: ${label(tier)} recommended because ${r.why}.`))
       .child(pill(`rv-offer-run-${kind}`, t, runLabel(last, this.runPrice(kind, tier), last?.at ? ago(last.at) : ""), (_e, cx) => { this.offerMenu = null; START[kind](tier, cx); }, false, t.foreground)
         .tooltip(`${last?.state === "done" ? "The same run again, paid again: " : ""}one ${label(tier)} call, read-only on the PR head; ${providerNow() ? (providerPrice(tier) ? "the provider reports its price; no cost cap applies" : "no price is reported; no cost cap applies") : REVIEW_CAP[tier] ? `it stops at $${REVIEW_CAP[tier]}` : "the harness command's own budget applies"}`))
       .child(pill(`rv-offer-ch-${kind}`, t, menu ? "Change model ▴" : "Change model ▾", (_e, cx) => { this.offerMenu = menu ? null : kind; cx.notify(); }).tooltip("A class up or down for this run; Haiku is not offered for code"))
-      .when(menu, (e) => e.children(choices.map((c, i) => pill(`rv-offer-${i}-${kind}`, t, `${c.label} (${this.runPrice(kind, c.value)})${c.value === tier ? " · chosen" : ""}`, (_e, cx) => choose(c.value, cx)).tooltip(c.tip))));
+      .when(menu, (e) => e.children(choices.map((c, i) => pill(`rv-offer-${i}-${kind}`, t, `${c.label} (${this.runPrice(kind, c.value)})${c.value === cur ? " · chosen" : ""}`, (_e, cx) => choose(c.value, cx)).tooltip(c.tip))));
   },
   // Whether the PR's repo is public, asked once per repo (gh repo view): the Security page says who can read a comment.
   loadVisibility(cx) {
@@ -6138,7 +6189,7 @@ export const ReviewMode = {
       try { out = r?.code === 0 ? JSON.parse(r.stdout) : null; } catch { /* no answer */ }
       if (!out?.claude?.length && !out?.codex?.length && !out?.harness?.length && !out?.harnesses?.length && !out?.providerModels?.length && !out?.providers?.length) return; // busy stays: no second try this session
       busy.delete(id);
-      const doc = { ...modelsDoc(), [id]: { ...d, at: Date.now(), sig, claude: out.claude ?? [], codex: out.codex ?? [], harness: out.harness ?? [], harnessName: out.harnessName ?? null, harnesses: out.harnesses ?? [], providers: out.providers ?? [], provider: out.provider ?? null, providerModels: out.providerModels ?? [], pinned: out.pinned ?? [], providerError: out.providerError ?? null } };
+      const doc = { ...modelsDoc(), [id]: { ...d, at: Date.now(), sig, claude: out.claude ?? [], codex: out.codex ?? [], harness: out.harness ?? [], harnessName: out.harnessName ?? null, harnesses: out.harnesses ?? [], providers: out.providers ?? [], provider: out.provider ?? null, providerModels: out.providerModels ?? [], pinned: out.pinned ?? [], providerError: out.providerError ?? null, reasoning: out.reasoning ?? null } };
       setShared("review.models", doc);
       readTextFile(modelsFile()).catch(() => null).then((before) => writeTextFile(modelsFile(), JSON.stringify(doc), before)).catch(() => null); // over the list from before (told nothing, writeTextFile leaves an existing file as it is)
       cx.notify();
@@ -7081,6 +7132,9 @@ export const ReviewMode = {
       ai && (ai.exact ? fact("rv-ov-ana", `analysis of ${head ? String(head).slice(0, 7) : "this head"}, ${ago(ai.generated)}`, `The analysis (${modelLabel(ai.model) ?? ai.model}) read the PR's current head commit.`)
         : fact("rv-ov-ana", `analysis of an earlier head, ${ago(ai.generated)}`, "The PR has new commits since the analysis ran: its layers and findings may be out of date. Re-analyze in the left column.", null, t.ansi3)),
       Boolean(cost) && fact("rv-ov-cost", cost.split(" (")[0], `What the AI runs on this PR cost: ${cost}.`),
+      // A reasoning level the runner did not know for this model: the run went through without it (llm.py retries once).
+      ai?.effortFallback && fact("rv-ov-effort", `${ai.effortFallback} is not available for this model; ran at its default`,
+        `The run asked for the ${ai.effortFallback} reasoning level, and the runner does not offer it for ${modelLabel(ai.model) ?? ai.model}: the call ran once more without a level.`, null, t.ansi3),
       // Two nouns instead of three stages with arrows; how many stand before the merge is that section's own count.
       fn.merged > 0 && fact("rv-ov-funnel", `${fn.merged} ${fn.merged === 1 ? "finding" : "findings"}${fn.reported > fn.merged ? ` from ${fn.reported} reports` : ""} ▸`, `${funnelLine(fn, (k) => REVIEWERS[k]?.[0] ?? k)} ${rows.length} stand before the merge. Click for the Findings tab.`,
         (_e, cx) => { this.tab = "findings"; cx.notify(); }),
