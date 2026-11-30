@@ -602,7 +602,8 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
     assert.equal(R.miniModel(kept, [], { id: "x9", state: "done" }).run, "done");
     const pr = { url: "https://github.com/o/r/pull/7", repo: "o/r", number: 7, title: "feat: x" };
     assert.deepEqual(R.miniModel({ target: pr }, [{ url: pr.url, risk: { top: "high", security: true }, progress: { findingsOpen: 9 } }]),
-      { kind: "review", head: "Review #7", title: "feat: x", repo: "o/r", url: pr.url, mark: { glyph: "⛨", word: "high", color: "ansi1", security: true, words: "" }, open: 9, run: null });
+      { kind: "review", head: "Review #7", title: "feat: x", repo: "o/r", url: pr.url, mark: { glyph: "⛨", word: "high", color: "ansi1", security: true, words: "" }, open: 9, inPr: 0, run: null });
+    assert.deepEqual([R.miniModel({ target: pr }, [{ url: pr.url, progress: { findingsOpen: 0, findingsInPr: 2 } }]).open, R.miniModel({ target: pr }, [{ url: pr.url, progress: { findingsOpen: 0, findingsInPr: 2 } }]).inPr], [0, 2], "the fixes in the PR are their own number");
     assert.deepEqual([R.miniModel({ target: pr }, null).mark, R.miniModel({ target: pr }, null).open, R.miniModel(null, []), R.miniModel({}, [])], [null, 0, null, null], "no entry in review.open: no mark; nothing minimized: null");
     for (const run of [null, { id: "x9", state: "done" }, { id: "x9", state: "failed" }]) { S.ids = new Set(); frame(`the minimized Explore chip, ${run?.state ?? "running"}`, () => R.renderMini(run)); assert.ok(["rv-mini", "rv-mini-open", "rv-mini-x"].every((id) => S.ids.has(id))); S.ids = null; }
     // Resume: a view that lost the page's state (a new one) takes it from the entry; the run ended meanwhile with an error.
@@ -661,6 +662,14 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
   S.store.set("pr.source", "mine"); v.showOther = v.showDone = true; draw(v, "panel: Mine with the other repos and the merged ones unfolded");
   v.choose(prs[0], cx); await settle(); draw(v, "panel: PR #2 chosen");
   assert.equal(S.store.get("pr.selected")["all@sA"], prs[0].url);
+  // The chip beside the diff's size is the review's own count, as its Findings tab has it: an in-PR fix is said, not
+  // hidden because it is no longer unresolved.
+  { const keep = S.store.get("review.open"), pr0 = v.pr;
+    v.pr = prs[0]; // the PR gh pr view loads for a chosen one; the chip reads it
+    S.store.set("review.open", [reg(prs[0], { findingsOpen: 0, findingsInPr: 2 })]);
+    S.texts = new Set(); draw(v, "panel: the chip, two fixes in the PR"); const chip = [...S.texts]; S.texts = null;
+    assert.ok(chip.includes("0 unresolved · 2 in the PR to verify"), "the panel's chip and the Findings tab say the same");
+    v.pr = pr0; S.store.set("review.open", keep); }
   S.spaces = [{ id: "sB", active: true, folder: "/h/b" }];
   draw(v, "panel: the frame a space switch starts"); v.onSpace(cx); await settle(); draw(v, "panel: another space");
   assert.equal(v.prSel, null, "another space shows its own pick (none yet: the list), not the PR from the first one");
@@ -726,6 +735,9 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
   S.store.set("review.open", [{ ...reg(prs[0], { findingsOpen: 3 }), risk: { top: "high", security: true, open: 3 } }]); // the chip's mark and count
   S.props = { part: "mini" }; S.store.set("review.minimized", { target: prs[0], at: now });
   const mini = new PrReview(); mini.init({}, cx); draw(mini, "the minimized review's chip");
+  S.store.set("review.open", [{ ...reg(prs[0], { findingsOpen: 0, findingsInPr: 2 }), risk: { top: "high", security: true, open: 0 } }]);
+  S.texts = new Set(); draw(mini, "the minimized review's chip, two fixes in the PR"); const miniTexts = [...S.texts]; S.texts = null;
+  assert.ok(miniTexts.includes("0 unresolved · 2 in the PR to verify"), "the minimized chip says the same as the panel's");
   S.spaces = null; S.props = null;
 }
 // Fit never puts the map in rows: in a view narrower than the picture, Fit (on by itself, or chosen) draws one row to
@@ -1235,6 +1247,39 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
   v.command(`fix-pick:${mine.id}`, cx); await settle(); p = v.sendP.fix;
   assert.deepEqual(p.items.map((x) => x.id), [mine.id], "the unresolved finding is ready for one agent");
   v.sendP = null; v.landed = null;
+}
+// A fix the PR carries is not unresolved. On the person's shape (two rows read "In the PR") the Overview's verdict and
+// the Findings tab's count line say "0 unresolved · 2 in the PR to verify", Before merge names them as a fix in the PR,
+// and a finding whose fix leaves the PR moves back. The registry entry carries both numbers, so the panel's chip and the
+// minimized chip say the same.
+{
+  const at = new Date().toISOString();
+  const doc = (a, b) => ({ runs: {}, status: {}, findings: [a, b].map(([id, line, title, severity]) => ({ id, reviewer: "claude", file: "library/reminders.py",
+    line, end: line, severity, title, detail: "The reminder is sent twice.", suggestion: "", code: "x", category: "bug", certainty: "derived" })) });
+  const v = await open({ ...PR2, findings: JSON.stringify(doc(["i1", 22, "Mail sent before the state change", "high"], ["i2", 23, "Reminder mailed twice", "high"])) });
+  const [a, b] = v.findings(), rep = (f, c) => ({ id: f.id, status: "fixed", commit: c, note: "done" });
+  assert.deepEqual([v.counts().unresolved, v.counts().in_pr], [2, 0], "both findings are unresolved before a fix lands");
+  v.find = { ...v.find, reports: { ...v.find.reports, [a.id]: rep(a, "c1"), [b.id]: rep(b, "c2") } };
+  v.landed = { head: v.headNow(), map: { c1: "in", c2: "in" } };
+  assert.deepEqual([v.fgroup(a), v.fgroup(b), v.counts().unresolved, v.counts().in_pr], ["in_pr", "in_pr", 0, 2], "the PR head carries both fixes");
+  const shown = (c, what) => { S.texts = new Set(); act(v, c, what); const got = [...S.texts]; S.texts = null; return got; };
+  const page = shown("page:overview", "the Overview, two fixes in the PR");
+  assert.ok(page.includes("0 unresolved · 2 in the PR to verify"), "the verdict counts neither as unresolved and says both wait on a check");
+  assert.ok(page.includes("Approve after verifying the fixes:") && page.includes("2 fixes in the PR, not verified yet"), "Before merge names them as a fix in the PR, and the action waits on the check");
+  assert.ok(!page.some((x) => /unresolved high finding/.test(x)), "and never as an unresolved finding");
+  assert.deepEqual(v.mergeRows().map((r) => [r.kind, r.title]), [["in_pr", "2 fixes in the PR, not verified yet"]], "one clause, not one row each");
+  assert.equal(v.attention()[0].label, "2 fixes in the PR, not verified yet", "the box over the layers says the same");
+  v.summary.set_value(""); v.insertBlockers();
+  assert.equal(v.summary.value(), "", "a high finding whose fix is in the PR asks for no change in the blockers draft");
+  assert.ok(shown("findings", "the Findings tab, two fixes in the PR").includes("0 unresolved · 2 in the PR to verify"), "the count line says the same");
+  assert.deepEqual([v.progressNow().findingsOpen, v.progressNow().findingsInPr], [0, 2], "the registry entry carries both numbers");
+  // A check on this head says one fix is not there: the finding is unresolved again, and the line moves with it.
+  v.find = { ...v.find, status: { [b.id]: { s: "open", at, verify: { result: "not_fixed", reason: "still there", head: v.headNow() } } } };
+  assert.deepEqual([v.fgroup(b), v.counts().unresolved, v.counts().in_pr], ["unresolved", 1, 1], "the fix is not in the PR any more");
+  const back = shown("page:overview", "the Overview, one fix back");
+  assert.ok(back.includes("1 unresolved finding · 1 in the PR to verify") && back.includes("Request changes:"), "one unresolved, one waiting on a check, and the action follows the one");
+  assert.deepEqual(v.mergeRows().map((r) => [r.kind, r.title]), [["finding", "Reminder mailed twice"], ["in_pr", "1 fix in the PR, not verified yet"]], "the one back is an unresolved finding; the other is still a fix in the PR");
+  assert.match(v.blockersNow().find((x) => x.kind === "finding").why, /unresolved high finding/, "an unresolved high finding keeps its word");
 }
 // The Findings tab's six groups, in the order of pr.js FINDING_GROUPS and with the empty ones left out: where a fix is
 // comes from git (landed: in | patch | out), and the status only settles what git cannot see (a dismissal, a check).

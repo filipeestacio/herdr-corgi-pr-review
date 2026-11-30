@@ -3,7 +3,7 @@
 // analysis as review.js holds it (pr.js mapReview), the merged findings (pr.js mergeFindings) and their states, and
 // returns text that starts with the PR and commit it is about. Pictures are Mermaid: an agent reads it as text and
 // GitHub draws it. A security finding is in here in full: this is for the person's own use, nothing is posted.
-import { taskList, taskHead, verdictParts, findingCounts, componentLine, CERTAINTY, SEVERITY_SCALE, levels, isGuard, secOldLine } from "./pr.js";
+import { taskList, taskHead, verdictParts, findingCounts, findingGroup, OPEN_GROUPS, componentLine, CERTAINTY, SEVERITY_SCALE, levels, isGuard, secOldLine } from "./pr.js";
 import { transitionText } from "./arch.js";
 import { langOf } from "./syntax.js";
 import { resPathView, asideOf, threatCited, skipText, guardLine } from "./views.js";
@@ -262,19 +262,23 @@ const bySeverity = (list) => [...list].sort((a, b) => (RANK[a.severity] ?? 9) - 
 const sevCount = (list) => ["high", "medium", "low"].map((k) => [k, list.filter((f) => f.severity === k).length]).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(", ");
 const numbered = (list, statusOf, asks, h, cx = null, moreOf = () => []) => list.flatMap((f, k) => [`${h} ${k + 1}. ${flat(f.title)}`, "", findingBody(f, { status: statusOf(f), asks, h: `${h}#`, cx, more: moreOf(f) })]);
 
-// Every unresolved finding, most severe first.
+// Every unresolved finding, most severe first, then the fixes the PR carries that no check has read: one line each
+// under In the PR, so the copied page says what the tab and the count line say.
 // notes: the AI notes without a finding (pr.js mergeFindings notes: {path, line, severity, reason}). sources: the
-// tab's line of who found how many ("Analysis 13", "Codex review: failed").
-export function findingsMd(findings, { pr, head, statusOf = () => "open", asks = [], code = null, moreOf = () => [], notes = [], sources = [] } = {}) {
-  const list = bySeverity(findings.filter((f) => unresolved(statusOf(f)))), cx = codeContext(code), settled = findings.filter((f) => !unresolved(statusOf(f))), fun = funnelOf(findings, statusOf);
+// tab's line of who found how many ("Analysis 13", "Codex review: failed"). stageOf: pr.js fixStage through findingGroup.
+export function findingsMd(findings, { pr, head, statusOf = () => "open", stageOf = () => null, asks = [], code = null, moreOf = () => [], notes = [], sources = [] } = {}) {
+  const groupOf = (f) => findingGroup(stageOf(f), statusOf(f));
+  const list = bySeverity(findings.filter((f) => OPEN_GROUPS.includes(groupOf(f)))), cx = codeContext(code), settled = findings.filter((f) => ["verified", "wontfix"].includes(groupOf(f))),
+    inPr = bySeverity(findings.filter((f) => groupOf(f) === "in_pr")), fun = funnelOf(findings, statusOf);
   // One part per severity ("## High (16)"), the findings numbered through under them: the preview lists a handful of
   // parts to tick, not one per finding.
   const groups = ["critical", "high", "medium", "low"].map((k) => [k, list.filter((f) => f.severity === k)]).filter(([, l]) => l.length), rest = list.filter((f) => !groups.some(([, l]) => l.includes(f)));
   const group = (title, l) => [`## ${title} (${l.length})`, "", ...l.flatMap((f) => [`### ${list.indexOf(f) + 1}. ${flat(f.title)}`, "", findingBody(f, { status: statusOf(f), asks, h: "####", cx, more: moreOf(f) })])];
   return doc(prLine({ pr, head }), "", `# ${count(list.length, "unresolved finding")}${list.length ? `: ${sevCount(list)}` : ""}`, "",
-    findings.length > 0 && countLine(findingCounts(findings, statusOf)), Boolean(funnelShort(fun)) && `${funnelShort(fun)}.`, sources.length > 0 && `Sources: ${sources.map(flat).join(" · ")}.`,
-    "A finding stays unresolved until a check reads the PR head and finds it fixed.", "",
+    findings.length > 0 && countLine(findingCounts(findings, statusOf, stageOf)), Boolean(funnelShort(fun)) && `${funnelShort(fun)}.`, sources.length > 0 && `Sources: ${sources.map(flat).join(" · ")}.`,
+    "A finding is unresolved until its fix is in the PR; a check on the PR head then moves it to Verified. A fix the PR carries that no check has read waits under its own heading.", "",
     ...groups.flatMap(([k, l]) => group(`${k[0].toUpperCase()}${k.slice(1)}`, l)), rest.length > 0 && group("Other severity", rest),
+    inPr.length > 0 && [`## In the PR, not verified yet (${inPr.length})`, "", ...inPr.map((f) => `- ${findingLine(f, null)}`), ""],
     settled.length > 0 && [`## Fixed or dismissed (${settled.length})`, "", ...settled.map((f) => `- ${findingLine(f, statusOf(f))}`), ""],
     notes.length > 0 && [`## AI notes (${notes.length})`, "", ...notes.map((x) => `- ${x.severity ?? "low"}: ${flat(x.reason)} (\`${x.path}:${x.line}\`)`), ""]);
 }
@@ -289,7 +293,7 @@ const componentsTable = (list) => table(["Component", "Kind", "Status", "Where",
 // says what the page says: verdict (review.js verdictNow, with the resilience blockers), action (pr.js verdictAction),
 // rows (review.js mergeRows: "Before merge"), nc (pr.js notChecked) with resLine (the resilience run in words), cost
 // (pr.js costLine), flow (the flow picture the page shows). code: rowsOf(file) for the code blocks.
-const ROW_KIND = { security: "Security", criterion: "Criterion", ask: "Criterion", finding: "Finding", conflict: "Merge conflict", ci: "CI check", rule: "Repo rule", verify: "Fix to verify", overlap: "Overlapping PR", resilience: "Resilience" };
+const ROW_KIND = { security: "Security", criterion: "Criterion", ask: "Criterion", finding: "Finding", conflict: "Merge conflict", ci: "CI check", rule: "Repo rule", verify: "Fix to verify", in_pr: "Fix in the PR", overlap: "Overlapping PR", resilience: "Resilience" };
 // size: "9 files +178 −10"; funnel: pr.js funnel() of the findings (how many reports became how many findings).
 export function overviewMd({ pr, head, ai = null, findings = [], statusOf = () => "open", checks = [], related = null, verdict: said = null, action = null, rows = null, nc = null, resLine = null, cost = null, flow = null, code = null, size = null, funnel = null }) {
   const list = taskList(ai?.asks ?? [], findings, ai?.unlinked ?? [], statusOf), verdict = said ?? (ai || findings.length ? verdictParts(list, findingCounts(findings, statusOf), { failed: checks.filter((c) => c.ok === false).length, oldRules: Boolean(ai?.securityFrom?.predates) }) : []);
@@ -422,16 +426,18 @@ const impactSection = (d) => ["", `## ${d.title}`, "", ...d.lines, ...(d.rows.le
 // form (who arrives, the check and where it sits, what it holds on, the way through every gate, what an attacker
 // controls and reaches, the evidence, the threats and the findings there), what a taken-over frame may do, the
 // crossings as a picture (views.js secPicture: the page's own, also below three crossings), the unresolved security
-// findings in full, exposure, rights, and what each run says it checked with its contradictions. runs: pr.js runsOf.
+// findings in full, the fixes the PR carries that no check has read, exposure, rights, and what each run says it
+// checked with its contradictions. runs: pr.js runsOf. stageOf: pr.js fixStage through findingGroup, as the page counts.
 // code: rowsOf(file) for the code blocks (the gate's line, each finding's lines); extra: Map(crossing key -> ask) of
 // the ways in the task does not ask for (review.js secExtra); moreOf(f): [[label, text]] from the view.
 const KIND_WORD = { entry: "Way in", right: "Right", call: "Call", bypass: "In-process call", operator: "Operator way" };
 const RESULT_WORD = { finding: "Finding", mitigated: "Mitigated", not_assessed: "Not assessed" };
 const dot = (s) => flat(s).replace(/\.+$/, "");
 // eff: review.js effZones (Map(card -> {trust, drawn, zone, why, cond})): where a card is really reachable from.
-export function securityMd({ pr, head, ai = null, findings = [], statusOf = () => "open", runs = {}, code = null, extra = new Map(), moreOf = () => [], eff = null }) {
-  const cx = codeContext(code), a = ai?.arch ?? null, threats = ai?.threats ?? [];
-  const openAll = findings.filter((f) => unresolved(statusOf(f))), list = bySeverity(openAll.filter((f) => f.security || f.category === "security"));
+export function securityMd({ pr, head, ai = null, findings = [], statusOf = () => "open", stageOf = () => null, runs = {}, code = null, extra = new Map(), moreOf = () => [], eff = null }) {
+  const cx = codeContext(code), a = ai?.arch ?? null, threats = ai?.threats ?? [], groupOf = (f) => findingGroup(stageOf(f), statusOf(f));
+  const openAll = findings.filter((f) => OPEN_GROUPS.includes(groupOf(f))), list = bySeverity(openAll.filter((f) => f.security || f.category === "security"));
+  const inPr = bySeverity(findings.filter((f) => (f.security || f.category === "security") && groupOf(f) === "in_pr"));
   const rows = crossingsOf({ arch: a, access: ai?.access ?? [], threats, gates: ai?.gates ?? [], bypasses: ai?.bypasses ?? [], findings: openAll });
   const changed = rows.filter(crossingChanged), rest = rows.filter((r) => !crossingChanged(r)), marks = archMarks(a, openAll, ai?.access, threats);
   // The unresolved findings a named threat stands on without being ⛨ (their effect is not access or data): a flood
@@ -440,7 +446,7 @@ export function securityMd({ pr, head, ai = null, findings = [], statusOf = () =
   // The guards: rules that take a right away, with the threat they hold against (views.js asideOf).
   const guards = asideOf({ arch: a, access: ai?.access ?? [], threats, gates: ai?.gates ?? [], bypasses: ai?.bypasses ?? [], findings: openAll }).guards ?? [];
   // Codex answers in text and a small Claude pass turns it into findings: an older run carries that pass's model.
-  const secN = findingCounts(findings, statusOf).security; // the page's one number: ⛨ findings once per cause
+  const secN = findingCounts(findings, statusOf, stageOf).security; // the page's one number: ⛨ findings once per cause
   const modelOf = (kind, r) => (!r.model ? "" : kind === "codex" && /^claude/i.test(r.model) ? ` (Codex; its text turned into findings by ${r.model})` : ` (${r.model})`);
   const label = (id) => a?.nodes?.find((n) => n.id === id)?.label ?? (a?.groups ?? []).find((g) => g.id === id)?.label ?? (id === "internet" ? "Internet" : id);
   const num = (r) => rows.indexOf(r) + 1, fline = (f) => `  - ${findingLine(f, statusOf(f))}`;
@@ -497,7 +503,7 @@ export function securityMd({ pr, head, ai = null, findings = [], statusOf = () =
   const ordered = placed.map((r) => r.f), why = new Map(placed.map((r) => [r.f.id, r.why]));
   const effLines = [...(eff ?? [])].map(([id, v]) => `- ${flat(label(id))}: ${v.cond ? `${v.trust[0].toUpperCase()}${v.trust.slice(1)} if ${v.cond.replace(/^if crossing /, "")}` : `Reachable as ${v.trust}`}. Drawn in ${flat(v.zone?.name ?? v.drawn)} (${v.drawn}), but ${flat(v.why)}${v.cond ? ` ${v.cond}` : ""}.`);
   return doc(prLine({ pr, head }), "", "# Security", "",
-    `${count(list.length, "unresolved security finding")}${list.length ? `: ${sevCount(list)}` : cited.length ? " about access or data" : ""}${secN && secN !== list.length ? `, ${count(secN, "cause")}` : ""}.${cited.length ? ` ${count(cited.length, "other unresolved finding backs", "other unresolved findings back")} a threat named here (${sevCount(cited)}).` : ""}`, "",
+    `${count(list.length, "unresolved security finding")}${list.length ? `: ${sevCount(list)}` : cited.length ? " about access or data" : ""}${secN && secN !== list.length ? `, ${count(secN, "cause")}` : ""}.${cited.length ? ` ${count(cited.length, "other unresolved finding backs", "other unresolved findings back")} a threat named here (${sevCount(cited)}).` : ""}${inPr.length ? ` ${count(inPr.length, "security fix")} ${inPr.length === 1 ? "is" : "are"} in the PR to verify.` : ""}`, "",
     // As the page counts: ⛨ findings once per cause, the findings behind a threat, the guards this PR loosens.
     rows.length > 0 && [secSentence(rows, secN, cited.length, guards.filter((g) => g.loosened).length), ""],
     // pr.js secNote: a run from before the current rules of the security view.
@@ -520,6 +526,7 @@ export function securityMd({ pr, head, ai = null, findings = [], statusOf = () =
       ordered.length > 1 && "Ordered by how far out they can be reached from, then by whether the way crosses a trust boundary, then by severity.", "",
       ...ordered.flatMap((f, k) => [`### ${k + 1}. ${flat(f.title)}`, "", findingBody(f, { status: statusOf(f), asks: ai?.asks ?? [], h: "####", extra: [why.has(f.id) && `- **Order:** ${why.get(f.id)}`, ...reach(f), ...proof(f)], cx, more: moreOf(f) })])],
     !ordered.length && ["## Findings (0)", "", "No unresolved security finding.", ""],
+    inPr.length > 0 && [`## In the PR, not verified yet (${inPr.length})`, "", ...inPr.map((f) => `- ${findingLine(f, null)}`), ""],
     guards.length > 0 && [`## Guards (${guards.length})`, "", "Rules that take a right away: they protect their resource and are no way in.", "",
       ...guards.map((g) => `- ${flat(guardLine(g, (x) => `\`${x}\``))}`), ""],
     exposureMd(ai, "##"), blastMd(ai, "##"),

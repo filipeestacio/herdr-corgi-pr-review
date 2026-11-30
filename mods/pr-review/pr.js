@@ -570,6 +570,10 @@ export function landedByFile(log, file) {
 export const FINDING_GROUPS = [["unresolved", "Unresolved"], ["progress", "Fix in progress"], ["ready", "Fix ready"], ["in_pr", "In the PR"], ["verified", "Verified"], ["wontfix", "Won't fix"]];
 export const GROUP_WORD = Object.fromEntries(FINDING_GROUPS);
 export const findingGroup = (stage, status) => status === "dismissed" ? "wontfix" : stage === "ended" ? "unresolved" : stage ?? (status === "fixed" ? "verified" : status === "progress" ? "progress" : "unresolved");
+// The groups that still need work before the fix can be in the PR: Unresolved, Fix in progress and Fix ready. The fixes
+// the PR head carries ("in_pr") wait on a check, not on a change, so they are outside them everywhere this one rule
+// counts: findingCounts, the task check, the Overview's verdict and Before merge.
+export const OPEN_GROUPS = ["unresolved", "progress", "ready"];
 
 // Whether a finding's box can be ticked for another fix: only a row with no stage of its own (unresolved, or a fix
 // that ended with nothing to apply) is tickable. A fix that is in the PR, ready to apply, verified or declined has
@@ -724,18 +728,20 @@ export const runIsStale = ({ run, alive, now = Date.now() } = {}) => {
   return age > RUN_SILENT_MS ? "silent" : false;
 };
 
-// The one way findings are counted (tab, bar, Overview, the Findings header): unresolved is every group but Verified
-// and Won't fix, so a fix in progress, a fix ready and a fix in the PR still count; high/medium/low and security count
-// the unresolved ones, so the severities add up to `unresolved`. `progress`, `ready`, `in_pr`, `verified` and `wontfix`
-// count the tab's groups (findingGroup, from fixStage over the persisted status): one number per heading.
+// The one way findings are counted (tab, bar, Overview, the Findings header): unresolved is what still needs work
+// before the fix can be in the PR, so Unresolved, Fix in progress and Fix ready count; a fix the PR head already carries
+// (in_pr) is counted on its own, because only a check is missing there. Verified and Won't fix are settled.
+// high/medium/low and security count the unresolved ones, so the severities add up to `unresolved`, and an in-PR
+// security finding does not add to the unresolved security count. `progress`, `ready`, `in_pr`, `verified` and
+// `wontfix` count the tab's groups (findingGroup, from fixStage over the persisted status): one number per heading.
 // causes: the unresolved ones counted once per cause (a finding with same_cause whose first is unresolved too is not
 // counted again); security counts causes, so the empty token at two places is ⛨ 1.
 export function findingCounts(findings, statusOf, stageOf = () => null) {
   const c = { total: findings.length, unresolved: 0, causes: 0, progress: 0, ready: 0, in_pr: 0, verified: 0, wontfix: 0, high: 0, medium: 0, low: 0, security: 0 };
-  const open = findings.filter((f) => !["verified", "wontfix"].includes(findingGroup(stageOf(f), statusOf(f))));
+  const open = findings.filter((f) => OPEN_GROUPS.includes(findingGroup(stageOf(f), statusOf(f))));
   for (const f of findings) {
     const g = findingGroup(stageOf(f), statusOf(f));
-    if (g === "verified" || g === "wontfix") { c[g] += 1; continue; }
+    if (g === "verified" || g === "wontfix" || g === "in_pr") { c[g] += 1; continue; }
     c.unresolved += 1; if (g !== "unresolved") c[g] += 1; c[f.severity] = (c[f.severity] ?? 0) + 1;
     if (followsOpen(f, open)) continue;
     c.causes += 1;
@@ -743,9 +749,10 @@ export function findingCounts(findings, statusOf, stageOf = () => null) {
   }
   return c;
 }
-// "3 unresolved: 2 high, 1 medium · 1 fix in progress · 1 fix ready · 1 in the PR · 1 verified · 1 won't fix"
+// "3 unresolved: 2 high, 1 medium · 1 fix in progress · 1 fix ready · 2 in the PR to verify · 1 verified · 1 won't fix"
+// The number's own summary line: the fixes the PR carries are said beside the unresolved ones, never counted in them.
 export const countLine = (c) => (!c.total ? "No findings" : [`${c.unresolved} unresolved${c.unresolved ? `: ${["high", "medium", "low"].filter((k) => c[k]).map((k) => `${c[k]} ${k}`).join(", ")}` : ""}`,
-  c.progress && `${c.progress} fix in progress`, c.ready && `${c.ready} fix ready`, c.in_pr && `${c.in_pr} in the PR`,
+  c.progress && `${c.progress} fix in progress`, c.ready && `${c.ready} fix ready`, c.in_pr && `${c.in_pr} in the PR to verify`,
   c.verified && `${c.verified} verified`, c.wontfix && `${c.wontfix} won't fix`].filter(Boolean).join(" · "));
 
 // The push a fix in the PR's checkout does when it is done: the work goes to the branch the PR merges from, so the
@@ -980,15 +987,18 @@ export function preMergeChecks({ title, rules = [], ctx = null }) {
 // What stands between the PR and a merge, most severe first: conflicts, failing CI, failed rules, high/critical
 // unresolved findings that this PR brings in (introduced_here not false; one that was there before is in alreadyThere)
 // and security findings of any severity (at their own severity; sent(f): a fix is out for it,
-// which does not resolve it), fixes not verified on this head,
-// overlapping open PRs (not the one this PR is stacked on: that is its base, the merge order is given).
-export function mergeBlockers({ checks = [], findings = [], unverified = 0, related = null, sent = () => false }) {
+// which does not resolve it), fixes not verified on this head, a fix the PR head already carries that no check has read
+// (inPr; not unresolved, yet a merge waits on its check), overlapping open PRs (not the one this PR is stacked on: that
+// is its base, the merge order is given).
+export function mergeBlockers({ checks = [], findings = [], inPr = [], unverified = 0, related = null, sent = () => false }) {
   const out = [];
   if (checks.some((c) => c.name === "No merge conflicts" && c.ok === false)) out.push({ kind: "conflict", severity: "high", title: "Code conflicts need to be resolved", why: "The base branch changed the same lines since this branch was cut: merge or rebase the base first." });
   const ci = checks.filter((c) => c.ci && c.ok === false);
   if (ci.length) out.push({ kind: "ci", severity: "high", title: `${ci.length} CI ${ci.length === 1 ? "check is" : "checks are"} failing`, why: ci.map((c) => c.name.replace(/^CI: /, "")).join(", ") });
   for (const c of checks.filter((x) => (x.rule || x.name === "Conventional Commit title") && x.ok === false)) out.push({ kind: "rule", severity: "medium", title: `Rule not met: ${c.name}`, why: c.why ?? "", where: c.where });
   for (const f of findings.filter((x) => (x.severity === "high" || x.severity === "critical" || x.security) && x.introduced_here !== false)) out.push({ kind: "finding", severity: x2(f.severity), title: f.title, why: `${f.file}:${f.line} · unresolved ${f.severity} finding${sent(f) ? " · fix sent, not verified" : ""}`, finding: f.id });
+  // One clause, not one row per finding: the fix is there, and only the check is missing (the Findings tab's In the PR).
+  if (inPr.length) out.push({ kind: "in_pr", severity: "medium", title: `${inPr.length} ${inPr.length === 1 ? "fix" : "fixes"} in the PR, not verified yet`, why: "The PR head carries the fix, and no check has read it there. Verify checks it on the PR head; a passed check moves it to Verified." });
   if (unverified) out.push({ kind: "verify", severity: "medium", title: `${unverified} ${unverified === 1 ? "fix is" : "fixes are"} not verified`, why: "Sent to Fix before the last push: verify them on the new head." });
   for (const p of related?.open ?? []) if (p.overlap > 0 && !p.stacked) out.push({ kind: "overlap", severity: "low", title: `Overlaps with open PR #${p.number}`, why: `Both change ${p.overlap} ${p.overlap === 1 ? "file" : "files"} (${(p.files ?? []).slice(0, 3).join(", ")}): agree on the merge order.`, url: p.url });
   return out;
@@ -1084,12 +1094,15 @@ const linked = (a, f) => a.findings.some((id) => f.ids.includes(id)) || (f.crite
 // the asks the head line counts: the acceptance criteria when the analysis marks them, else every ask but the extras.
 // A finding of a cause whose first finding is still open (same_cause): it does not count again.
 const followsOpen = (f, open) => Boolean(f.same_cause) && open.some((g) => g !== f && (g.id === f.same_cause || (g.ids ?? []).includes(f.same_cause)));
-export function taskList(asks = [], findings = [], unlinked = [], statusOf = () => "open") {
-  const open = findings.filter((f) => !["fixed", "dismissed"].includes(statusOf(f)));
+// open: the findings that still need work (review.js findingsByGroup: Unresolved, Fix in progress, Fix ready). The page
+// passes it, so a fix the PR carries is not listed as an unresolved security finding or an "other" one; without it the
+// persisted status decides, as before.
+export function taskList(asks = [], findings = [], unlinked = [], statusOf = () => "open", open = null) {
+  const live = open ?? findings.filter((f) => !["fixed", "dismissed"].includes(statusOf(f)));
   const row = (ask) => { const fs = findings.filter((f) => linked(ask, f)); return { ask, findings: fs, unlinked: !fs.length && unlinked.includes(ask.id) }; };
   const marked = asks.some((a) => a.acceptance === true), criteria = asks.filter((a) => a.state !== "extra" && (!marked || a.acceptance === true));
-  return { security: open.filter((f) => f.security && !followsOpen(f, open)), rows: asks.filter((a) => a.state !== "extra").map(row), extra: asks.filter((a) => a.state === "extra").map(row),
-    other: open.filter((f) => !f.security && !asks.some((a) => linked(a, f))), marked, criteria: criteria.length, met: criteria.filter((a) => a.state === "met").length };
+  return { security: live.filter((f) => f.security && !followsOpen(f, live)), rows: asks.filter((a) => a.state !== "extra").map(row), extra: asks.filter((a) => a.state === "extra").map(row),
+    other: live.filter((f) => !f.security && !asks.some((a) => linked(a, f))), marked, criteria: criteria.length, met: criteria.filter((a) => a.state === "met").length };
 }
 const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 // The Overview's groups of criteria: the acceptance criteria ("head") and the rest of the description ("rest"), each
@@ -1107,18 +1120,24 @@ const reachAssumed = (f) => (f.path_certainty ?? f.certainty) === "assumed";
 // merged findings are one), the task's
 // criteria, and the blockers besides findings (failed rules or checks, fixes not verified on this head). It does not
 // count the high findings: the groups below say how severe each one is. Without a task and without a security finding:
-// the unresolved findings. → [{key, text, short, tone: security | ok | plain}]; `short` is the bar's excerpt
-// ("⛨ 2 high · 0/5 criteria"), from the same parts so the two never disagree.
+// the unresolved findings, and the fixes the PR already carries that no check has read ("2 in the PR to verify"), so
+// the second kind is never dropped from the verdict. → [{key, text, short, tone: security | ok | plain}]; `short` is
+// the bar's excerpt ("⛨ 2 high · 0/5 criteria"), from the same parts so the two never disagree.
 // oldRules: the security run was made under older rules of the security view (secNote); the ⛨ count then says so
 // ("older rules, re-run"), in the line and in the bar, because what carries ⛨ through one of its threats may change.
 export function verdictParts(l, c, { failed = 0, toVerify = 0, oldRules = false } = {}) {
-  const sec = l.security, secHigh = sec.filter((f) => f.severity === "high").length, open = c.unresolved ? count(c.unresolved, "unresolved finding") : "No unresolved findings";
+  const sec = l.security, secHigh = sec.filter((f) => f.severity === "high").length;
+  const inPr = c.in_pr ? `${c.in_pr} in the PR to verify` : null; // a fix the PR carries, waiting on a check
+  const open = c.unresolved ? (inPr ? `${count(c.unresolved, "unresolved finding")} · ${inPr}` : count(c.unresolved, "unresolved finding")) : inPr ? `0 unresolved · ${inPr}` : "No unresolved findings";
   const assumed = sec.filter(reachAssumed).length, old = oldRules ? " (older rules, re-run)" : ""; // words, not the noun "reach": that an attacker gets there is assumed
   const notes = [!assumed ? null : assumed === sec.length ? "assumed reachable" : `${assumed} assumed reachable`, oldRules && "older rules, re-run"].filter(Boolean), reach = notes.length ? ` (${notes.join("; ")})` : "";
   return [sec.length === 1 && { key: "security", text: `1 security cause, ${sec[0].severity}${reach}`, short: `⛨ 1 ${sec[0].severity}${old}`, tone: "security" },
     sec.length > 1 && { key: "security", text: `${sec.length} security causes, ${secHigh || "none"} high${reach}`, short: `${secHigh ? `⛨ ${secHigh} high` : `⛨ ${sec.length}`}${old}`, tone: "security" },
     l.criteria > 0 && { key: "criteria", text: metText(l), short: `${l.met}/${l.criteria} criteria`, tone: l.met === l.criteria ? "ok" : "plain" },
-    !sec.length && !l.criteria && { key: "findings", text: open, short: open, tone: c.unresolved ? "plain" : "ok" },
+    !sec.length && !l.criteria && { key: "findings", text: open, short: open, tone: c.unresolved || c.in_pr ? "plain" : "ok" },
+    // With a security cause or a task speaking, the findings part above is not there: the fixes in the PR still are,
+    // so a verdict that reads "Request changes" for them says what is missing.
+    Boolean(sec.length || l.criteria) && inPr && { key: "in_pr", text: inPr, short: inPr, tone: "plain" },
     failed > 0 && { key: "checks", text: `${count(failed, "check")} failed`, short: `${count(failed, "check")} failed`, tone: "plain" },
     toVerify > 0 && { key: "verify", text: `${count(toVerify, "fix", "fixes")} to verify`, short: `${count(toVerify, "fix", "fixes")} to verify`, tone: "plain" }].filter(Boolean);
 }
@@ -1142,9 +1161,10 @@ export const realRules = (rules = []) => rules.filter((r) => !/acceptance|criter
 
 // What stands before the merge, as rows for the Overview, most urgent first: the unresolved security findings, the
 // findings that break a criterion not met (most severe first), a criterion not met that no finding stands for, then the
-// other blockers (pr.js mergeBlockers: high findings, conflicts, CI, rules, fixes to verify, overlapping PRs). A finding
-// already there before this PR is not in it. → [{kind: security | criterion | ask | finding | conflict | ci | rule |
-// verify | overlap, title, finding?, ask?, asks (the unmet criteria it breaks), where?, why?, url?}]
+// other blockers (pr.js mergeBlockers: high findings, conflicts, CI, rules, fixes to verify, the fixes the PR carries
+// that no check has read, overlapping PRs). A finding already there before this PR is not in it. → [{kind: security |
+// criterion | ask | finding | conflict | ci | rule | verify | in_pr | overlap, title, finding?, ask?, asks (the unmet
+// criteria it breaks), where?, why?, url?}]
 const RANK = { critical: 0, high: 1, medium: 2, low: 3 };
 export function beforeMerge({ list, findings = [], blockers = [], statusOf = () => "open" }) {
   const unmet = list.rows.filter((r) => ["broken", "partly", "not_done"].includes(r.ask.state)), ids = new Set(), rows = [];
@@ -1160,9 +1180,9 @@ export function beforeMerge({ list, findings = [], blockers = [], statusOf = () 
   return rows;
 }
 // The action the Overview suggests from those rows: anything the author has to change asks for changes; fixes waiting
-// for a check (and PRs that overlap) only delay an approval.
+// for a check (in the PR too) and PRs that overlap only delay an approval.
 export function verdictAction(rows) {
-  const change = rows.filter((r) => !["verify", "overlap"].includes(r.kind)).length, verify = rows.some((r) => r.kind === "verify");
+  const change = rows.filter((r) => !["verify", "in_pr", "overlap"].includes(r.kind)).length, verify = rows.some((r) => r.kind === "verify" || r.kind === "in_pr");
   return change ? "Request changes" : verify ? "Approve after verifying the fixes" : "Approve";
 }
 

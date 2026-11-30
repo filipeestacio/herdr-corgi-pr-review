@@ -29,7 +29,7 @@ import { startAgentTab, deliverPending } from "./agent-tab.js"; // starts it and
 import { loadDiff, saveDiff } from "./diffcache.js";
 import { setupBanner, renderSetup, loadSetup, runSetup, openUrl, readConfig } from "./setup-view.js";
 import { chip, PRIORITY_TIP, layoutPump } from "./stack.js";
-import { panelState, bodyTab, DONE_DAYS, diffTooLarge, filesToDiff, isOpenPr, byState, listRows, riskSignal, progressText, pendingText, rowMarks, mineGroups, progressRows, removedText, withPick, openSig, panelShown, byRef, fileRisk, leftNow, wrapCode, codeCols, sliceSpans, markLabel, textW, panelButtons, panelHit, panelPress, PANEL_EDGE, spaceFolders, headBranch, spaceBranches, branchPrQuery, branchPrs, spaceOrder, focusedPr, spaceEmpty, worktreePrs } from "./views.js";
+import { panelState, bodyTab, DONE_DAYS, diffTooLarge, filesToDiff, isOpenPr, byState, listRows, riskSignal, progressText, pendingText, rowMarks, mineGroups, progressRows, removedText, withPick, openSig, panelShown, byRef, fileRisk, leftNow, wrapCode, codeCols, sliceSpans, markLabel, textW, panelButtons, panelHit, panelPress, PANEL_EDGE, spaceFolders, headBranch, spaceBranches, branchPrQuery, branchPrs, spaceOrder, focusedPr, spaceEmpty, worktreePrs, findingsShort } from "./views.js";
 import { keepLast, dragPath, miniRowPx } from "./views.js"; // every cache has a limit; a file head's path to drag; the chip's own row
 import { ReviewMode, startReview, startExplore, saveKey, flowCard, modelPills, modelLabel, currentModel, renderReviews, renderModels, renderAgentBar, renderKeys, renderCardMenu, renderMini, miniModel, resumeMini, initModelsState } from "./review.js";
 import { highlightJob, highlightStep, langOf, firstLineOf, colors, renderLine, editorSyntax } from "./syntax.js";
@@ -1797,9 +1797,10 @@ export default class PrReview extends View {
       .child(h_flex().flex_1().gap(6).items_center().text_size(TYPE.panel).when(!this.files.length, (e) => e.invisible()).child(div().id(`pr-add-${this.uid}`).tooltip("Lines added in this diff").text_color(t.ansi2).child(`+${add}`)).child(div().id(`pr-del-${this.uid}`).tooltip("Lines removed in this diff").text_color(t.ansi1).child(`−${del}`))
         // What the review knows of this PR (loadMarks): its risk mark and how many findings are unresolved.
         .children(named?.url ? this.riskChips(t, named.url, `pr-sel-${this.uid}`) : [])
-        // The count is the review's own (its registry entry: findings of several sources merged), so both places agree.
-        .when(Boolean(resume?.progress?.findingsOpen), (e) => e.child(div().id(`pr-sel-n-${this.uid}`).tooltip("Unresolved findings in this PR's review. Resume shows them.")
-          .text_color(t.muted).child(`${resume.progress.findingsOpen} unresolved`))))
+        // The count is the review's own (its registry entry: findingCounts over the groups), so both places agree: what
+        // still needs work, then the fixes the PR carries that wait on a check.
+        .when(Boolean(findingsShort(resume?.progress)), (e) => e.child(div().id(`pr-sel-n-${this.uid}`).tooltip("The findings of this PR's review, as its Findings tab counts them: what still needs work, then what waits on a check in the PR. Resume shows them.")
+          .text_color(t.muted).child(findingsShort(resume.progress)))))
       .when(tab === "diff" && this.files.length > 0, (e) => e.child(pill(`pr-wrap-${this.uid}`, t, shared("review.wrap") === true ? "Wrap on" : "Wrap off", () => setShared("review.wrap", shared("review.wrap") !== true), false,
         "Long lines wrap, or are cut at the panel's edge. The review's Line wrap switch is the same setting.")))
       .when(tab === "diff" && Boolean(this.open && !this.patch), (e) => e
