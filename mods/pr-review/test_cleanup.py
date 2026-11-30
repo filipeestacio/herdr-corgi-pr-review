@@ -1,5 +1,6 @@
 """Run: python3 test_cleanup.py  (every host call and every git call stubbed; no network, no git, temp folders)."""
 import json
+import os
 import pathlib
 import tempfile
 import time
@@ -105,16 +106,38 @@ assert item["eligible"] is False and "uncommitted" in item["why"], item
 assert cleanup.apply(recorded={"acme/api": entry(dirty)}, now=NOW)["removed"] == [] and dirty.exists()
 print("dirty ok")
 
-# A review checkout still there: kept. One per PR (pr-review-<number>) keeps the clone as the shared one did.
+# A review checkout of that repository: it keeps the clone while it was used within the age, and not a day longer. One
+# per PR (pr-review-<number>) and the older shared pr-review count the same way; the tree's own age is the mtime that
+# worktree.py prunes it by.
 left = folder("left")
 cleanup.call = stub()
-(WORKTREES / "left" / "pr-review-7").mkdir(parents=True)
+tree = WORKTREES / "left" / "pr-review-7"
+tree.mkdir(parents=True)
+os.utime(tree, (NOW - 3 * DAY, NOW - 3 * DAY))  # the test's clock, not the machine's
 item = only_one({"acme/api": entry(left)})
-assert item["eligible"] is False and "review checkout" in item["why"] and "pr-review-7" in item["why"], item
-(WORKTREES / "left" / "pr-review-7").rmdir()
-(WORKTREES / "left" / "pr-review").mkdir(parents=True)
+assert item["eligible"] is False and "review checkout" in item["why"] and "pr-review-7" in item["why"] and "3 days ago" in item["why"], item
+ago = NOW - 31 * DAY
+os.utime(tree, (ago, ago))
+item = only_one({"acme/api": entry(left)})
+assert item["eligible"] is True and item["why"] == "", item  # a tree older than the age does not keep the clone
+os.utime(tree, (NOW - 2 * DAY, NOW - 2 * DAY))
+item = only_one({"acme/api": entry(left)})
+assert item["eligible"] is False and "2 days ago" in item["why"], item
+tree.rmdir()
+legacy = WORKTREES / "left" / "pr-review"
+legacy.mkdir(parents=True)
+os.utime(legacy, (NOW - 1 * DAY, NOW - 1 * DAY))
 item = only_one({"acme/api": entry(left)})
 assert item["eligible"] is False and "review checkout" in item["why"], item
+os.utime(legacy, (ago, ago))
+item = only_one({"acme/api": entry(left)})
+assert item["eligible"] is True, item
+# The clone's own age decides first: a clone used within the age is kept, with an old tree beside it.
+item = only_one({"acme/api": entry(left, used=NOW - 5 * DAY)})
+assert item["eligible"] is False and "5 days" in item["why"], item
+legacy.rmdir()
+item = only_one({"acme/api": entry(left)})
+assert item["eligible"] is True and item["why"] == "", item  # no tree at all: nothing holds it
 print("review worktree ok")
 
 # An earlier version's review checkout inside the clone: kept too.
