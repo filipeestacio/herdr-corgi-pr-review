@@ -14,7 +14,7 @@ import { v_flex, h_flex, Scrollbar, TextView, v_virtual_list, VirtualListScrollH
 import { exec, hc, run, focused, pickFolder, theme, settings, readTextFile, writeTextFile, shared, setShared, appHome, nextCommand, watchFolder, openOverlay, closeOverlay, props, home, placement } from "herdr";
 import { spaces, agents, terminals, watch } from "./live.js";
 import { hostOfLink, parseLink, hostWord, hostLong } from "./host.js"; // never straight from Herdr (live.js says why)
-import { parseReports, findingStatus, fixStage, fixEndedLine, landedByFile, fixStillWorking, fixJump, reportCommit, reportTip, findingGroup, selectableStage, stageNoFix, FINDING_GROUPS, GROUP_WORD, mergeFindings, findingCounts, countLine, runsOf, runIsStale, fixPrompt, hash, touchReview, expireReviews, resumeFields, itemKeys, expandTabs, tokenAt, agoSpan } from "./pr.js";
+import { parseReports, findingStatus, fixStage, fixEndedLine, landedByFile, fixStillWorking, terminalStatus, FIX_IDLE_GRACE_MS, fixJump, reportCommit, reportTip, findingGroup, selectableStage, stageNoFix, FINDING_GROUPS, GROUP_WORD, mergeFindings, findingCounts, countLine, runsOf, runIsStale, fixPrompt, hash, touchReview, expireReviews, resumeFields, itemKeys, expandTabs, tokenAt, agoSpan } from "./pr.js";
 import { agentArgs, harnessProfile, harnessAgent, pendingWaitNote, tabTaskDelivery } from "./pr.js"; // a new agent tab: the harness profile's own command, else Claude Code
 import { startAgentTab } from "./agent-tab.js"; // starts it and gets the text there (an argument, or a send once the agent reports ready)
 import * as C from "./context.js";
@@ -662,6 +662,7 @@ export const ReviewMode = {
     this.page = "overview"; this.archMode = "diff"; this.fold = { summary: true, blockers: true, checks: false }; this.blastOpen = false;
     this.ctx = null; this.needCloneRoots = null; this.since = null; this.sinceOn = false; this.lastReviewed = null; this.verifyBusy = false;
     this.find = { list: [], runs: {}, status: {}, reports: {} };
+    this.idleSince = {}; // per terminal: when a frame first saw it idle (fixStillWorking's grace), reset with the copy
     // Reviewer runs and the fixing agent's reports land in pr-data/findings: follow that folder.
     cx.spawn(async (cx) => {
       await exec("mkdir", ["-p", findDir()]).catch(() => null);
@@ -1808,17 +1809,36 @@ export const ReviewMode = {
   // and fix head; none while one is on its way; a failed call is not kept, so a later frame asks again. The labels stay
   // as they were until an answer arrives.
   fileLog(head, fixHead) { return this.fileLogs?.[`${head}|${fixHead}`] ?? null; },
+  // The terminal a job names, when the terminal list has it live, else null. A job whose terminal is gone keeps only
+  // its age (pr.js fixStillWorking).
+  liveTerminal(address, list = []) { return address ? list.find((x) => x.address === address && x.state === "live") ?? null : null; },
+  // When each terminal was first seen idle, by address (pr.js fixStillWorking's grace): the first frame that sees one
+  // idle records the time, the time stays while it is idle, and it is dropped when the status leaves idle (or the
+  // terminal does). The whole map is replaced, so no closed terminal keeps a time.
+  idleSeen(list = [], now = Date.now()) {
+    const seen = {};
+    for (const t of list) if (terminalStatus(t) === "idle") seen[t.address] = this.idleSince?.[t.address] ?? now;
+    this.idleSince = seen;
+    return seen;
+  },
+  // What pr.js fixStillWorking needs about a job's terminal, from one list and one idle record: the live terminal itself
+  // (its status decides), and when it went idle.
+  fixTerminal(job, list = [], idle = {}) {
+    const terminal = this.liveTerminal(job?.terminal, list);
+    return { terminal, idleSince: terminal ? idle[terminal.address] ?? null : null };
+  },
   // The fix head a finding's place depends on the file log for, or null: a fix sent on an older head, no report from
   // its agent (a "fixed" report answers for itself, or does not count: reportProblem), not declined and not discarded,
   // the finding not dismissed, and no check on this head that would answer. Its agent is still working (pr.js
-  // fixStillWorking: a live terminal, or under ten minutes old) while it may yet report a commit, so nothing is read
-  // from the file then.
+  // fixStillWorking: a working or blocked terminal, an idle one inside the grace, a job under ten minutes old) while it
+  // may yet report a commit, so nothing is read from the file then.
   fileFixHead(f) {
     const st = this.find.status[f.id] ?? {}, r = this.find.reports[f.id], job = this.fixJob(f), head = this.headNow(), fixHead = st.fixHead ?? null;
     if (!fixHead || !head || fixHead === head || st.s === "dismissed") return null;
     if (this.startingFix(f.ids)) return null; // a fix tab still booting: nothing was sent, so git has nothing to say
     if (r?.status === "fixed" || r?.status === "wontfix" || job?.state === "discarded") return null; // reported: its own answer, or the report above
-    if (fixStillWorking({ job, now: Date.now(), terminalLive: Boolean(job?.terminal) && terminals().some((x) => x.address === job.terminal && x.state === "live") })) return null;
+    const list = job?.terminal ? terminals() : [], idle = job?.terminal ? this.idleSeen(list) : {};
+    if (fixStillWorking({ job, now: Date.now(), ...this.fixTerminal(job, list, idle) })) return null;
     const v = st.verify;
     if (v?.head === head && !v.branch) return null; // a check read this head: its answer stands
     return fixHead;
@@ -1892,27 +1912,35 @@ export const ReviewMode = {
   // Whether this panel is waiting to send a fix's text (startMainFix): a state held in memory, never a fix job.
   startingFix(ids) { const s = this.fixStarting; return Boolean(s && s.ids.some((id) => ids.includes(id))); },
   // What a running fix job's liveness is, per job, as one short string: a fix's stage depends on it (pr.js
-  // fixStillWorking: a live terminal, or a job under ten minutes old), so stages() is made again when either changes.
-  // The job's id, whether its terminal is alive (jobs with no terminal read 0), and whether it is still young. The
-  // young token is what a main fix needs: it names no terminal, so without it the stage map made while the job was
-  // young kept "Fix in progress" after the ten minutes ran out. Empty when no job runs, and then Herdr is not asked.
+  // fixStillWorking: a working or blocked terminal, an idle one inside the grace, a job under ten minutes old), so
+  // stages() is made again when the terminal's state, its idle age, or the job's age changes. The job's id, whether its
+  // terminal is live (jobs with no terminal read 0), its status word and its idle band (i inside the grace, o outside,
+  // - when it is not idle), and whether the job is still young. The young token is what a main fix needs: it names no
+  // terminal, so without it the stage map made while the job was young kept "Fix in progress" after the ten minutes ran
+  // out. The status word and band are what a live agent needs: without them the map kept its word after the agent's turn
+  // ended, and an idle agent past the grace never left "Fix in progress". Empty when no job runs, and then Herdr is not
+  // asked.
   fixLiveSig() {
     const jobs = this.fixes().filter((j) => j.state === "running");
     if (!jobs.length) return "";
-    const now = Date.now(), live = jobs.some((j) => j.terminal) ? terminals() : [];
-    return jobs.map((j) => `${j.id}:${j.terminal && live.some((x) => x.address === j.terminal && x.state === "live") ? 1 : 0}:${j.at && now - j.at < 600000 ? "y" : "o"}`).join("|");
+    const now = Date.now(), live = jobs.some((j) => j.terminal) ? terminals() : [], idle = this.idleSeen(live, now);
+    return jobs.map((j) => {
+      const terminal = this.liveTerminal(j?.terminal, live), status = terminalStatus(terminal);
+      const band = status === "idle" ? (now - (idle[j.terminal] ?? now) < FIX_IDLE_GRACE_MS ? "i" : "o") : "-";
+      return `${j.id}:${terminal ? 1 : 0}:${status ?? "-"}:${band}:${j.at && now - j.at < 600000 ? "y" : "o"}`;
+    }).join("|");
   },
-  // Whether a job's agent still works (pr.js fixStillWorking), from one terminal list and one clock for the whole map:
-  // the same two readings fixLiveSig signs, so a stage map and its deps cannot disagree.
-  workingNow(live, now = Date.now()) {
-    return (job) => fixStillWorking({ job, now, terminalLive: Boolean(job?.terminal) && live.some((x) => x.address === job.terminal && x.state === "live") });
+  // Whether a job's agent still works (pr.js fixStillWorking), from one terminal list, one idle record and one clock for
+  // the whole map: the same readings fixLiveSig signs, so a stage map and its deps cannot disagree.
+  workingNow(live = [], idle = {}, now = Date.now()) {
+    return (job) => fixStillWorking({ job, now, ...this.fixTerminal(job, live, idle) });
   },
   // What a fix that ended without a result says about itself (pr.js fixEndedLine), or null. Read from the stage, so a
   // commit that touched the file (In the PR) never carries it, and from the same readings fixLiveSig signs.
   endedLine(f) {
     if (this.fstage(f) !== "ended") return null;
-    const job = this.fixJob(f), live = job?.terminal ? terminals() : [], now = Date.now();
-    return fixEndedLine({ job, terminalLive: Boolean(job?.terminal) && live.some((x) => x.address === job.terminal && x.state === "live"), verified: this.find.status[f.id]?.verify ?? null, head: this.headNow(), now });
+    const job = this.fixJob(f), live = job?.terminal ? terminals() : [], idle = job?.terminal ? this.idleSeen(live) : {}, now = Date.now();
+    return fixEndedLine({ job, ...this.fixTerminal(job, live, idle), verified: this.find.status[f.id]?.verify ?? null, head: this.headNow(), now });
   },
   // Every finding's stage in one pass (pr.js fixStage), kept while the findings, their statuses, the fix jobs, the head
   // and git's answer stay the same: a frame asks this from every row, heading and count.
@@ -1920,7 +1948,8 @@ export const ReviewMode = {
     const deps = [this.findings(), this.find.status, this.find.reports, this.threadDoc, this.threadKey(), this.headNow(), this.landed, this.fixStarting, this.fileLogs, this.fixLiveSig(), this.shas];
     if (this.stageMemo && deps.every((d, i) => d === this.stageMemo.deps[i])) return this.stageMemo.map;
     const head = this.headNow(), landed = this.landedNow(head), jobs = this.fixes().filter((j) => j.state === "running");
-    const working = this.workingNow(jobs.some((j) => j.terminal) ? terminals() : []);
+    const live = jobs.some((j) => j.terminal) ? terminals() : [], idle = this.idleSeen(live);
+    const working = this.workingNow(live, idle);
     const map = new Map(this.findings().map((f) => {
       const job = this.fixMeta(f), raw = this.fixJob(f), commit = job?.commit ?? null;
       // A reported fix with no commit this clone can apply has nothing on its way, whatever its agent does: it reads
@@ -2891,13 +2920,14 @@ export const ReviewMode = {
   // (a session's folder, a space's checkout) is not moved there, and a branch diff has no PR to branch from. Read when
   // the fix text is built, so its task and the branch prepareFixCheckout makes are the same one.
   fixLocalBranch() { return !this.worktree?.local && this.fixBase() === this.worktree?.path ? this.fixBranchName() : null; },
-  // Whether a fix still works in the checkout at this path (pr.js fixStillWorking: a live terminal, or a job under ten
-  // minutes old): its tree must stay where the agent found it (makeWorktree).
+  // Whether a fix still works in the checkout at this path (pr.js fixStillWorking: a working or blocked terminal, an
+  // idle one inside the grace, a job under ten minutes old): its tree must stay where the agent found it (makeWorktree).
   fixFrozen(path) {
     if (!path) return false;
     const jobs = this.fixes().filter((j) => j.folder === path && j.state === "running");
     if (!jobs.length) return false;
-    const working = this.workingNow(jobs.some((j) => j.terminal) ? terminals() : []); // one terminal list for them all
+    const anyTerminal = jobs.some((j) => j.terminal), live = anyTerminal ? terminals() : [], idle = anyTerminal ? this.idleSeen(live) : {}; // one list for them all
+    const working = this.workingNow(live, idle);
     return jobs.some((j) => working(j));
   },
   // Puts the review's own checkout on its fix branch before an agent starts there, so the agent's commit is on a branch
@@ -2929,8 +2959,13 @@ export const ReviewMode = {
   fixView(job) {
     const commit = job && TH.fixCommit(job, this.replies, this.find.reports);
     // agents() has only terminals shown in a pane; a sub-agent runs in the background, so terminals() (hc ls) too.
-    const agent = job?.terminal ? agents().find((a) => a.address === job.terminal) ?? terminals().find((x) => x.address === job.terminal && x.state === "live") : null;
-    const status = agent?.status === "blocked" ? "waits for your OK" : agent?.status;
+    const live = job?.terminal ? terminals() : [], agent = job?.terminal ? agents().find((a) => a.address === job.terminal) ?? this.liveTerminal(job.terminal, live) : null;
+    const said = terminalStatus(agent);
+    // An idle agent past the grace no longer works the fix (pr.js fixStillWorking), so its facts say ended, not idle. A
+    // session is left with its own word: the person may still use that terminal, and the fix reads by the stage. Inside
+    // the grace the terminal's own word stands: idle, never working.
+    const idle = said === "idle" && job?.state === "running" && job.target !== "session" ? this.idleSeen(live) : null;
+    const status = said === "blocked" ? "waits for your OK" : said === "idle" && idle && !fixStillWorking({ job, terminal: agent ?? this.liveTerminal(job.terminal, live), idleSince: idle[job.terminal] ?? null }) ? "ended" : said;
     // A fix sent to a new tab reads by that tab's agent; one sent to the PR's own session reads by the session, whose
     // terminal the terminal list may not name (it is not the fix's own agent), not as ended.
     return job ? { job, commit, status: status ?? (job.target === "main" ? "main agent" : job.target === "session" ? "the PR's session" : "ended") } : null;

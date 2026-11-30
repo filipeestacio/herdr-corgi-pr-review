@@ -471,8 +471,8 @@ export function findingStatus(f, status, reports, head, lineNow) {
 // "discarded", commit: the sha it reported | null, declined: true when its report says "wontfix"}. landed: where that
 // commit is in base..head (worktree.py contains: "in" | "patch" | "out"), null while unknown. verified: the persisted
 // check ({result, head, branch}; branch set = read on the fix branch), null when none. head: the PR head shown.
-// working: whether the job's agent still works (pr.js fixStillWorking, read by the caller with the terminal list and
-// the job's age); null when the caller cannot say, and then a running job keeps its word.
+// working: whether the job's agent still works (pr.js fixStillWorking, read by the caller from the terminal's status,
+// the idle grace and the job's age); null when the caller cannot say, and then a running job keeps its word.
 export function fixStage({ job = null, landed = null, verified = null, head = null, working = null } = {}) {
   if (job?.declined) return "wontfix";
   const commit = job?.commit ?? null, read = Boolean(verified?.head) && Boolean(head) && verified.head === head && !verified.branch;
@@ -489,12 +489,12 @@ export function fixStage({ job = null, landed = null, verified = null, head = nu
 
 // A fix that ended without a result, as its row says it (review.js stageTip and the row's badge): where it was sent and
 // how long ago, and that nothing came back. Null in every other case, because the same decision as fixStage answers:
-// no job, a reported commit (there is a fix to place), an agent that may still work (a live terminal, under ten
-// minutes), or a check that read this head. The caller's file answer can still make the row "in the PR"; it then asks
-// for no line.
-export function fixEndedLine({ job = null, terminalLive = false, verified = null, head = null, now = Date.now() } = {}) {
+// no job, a reported commit (there is a fix to place), an agent that may still work (a working or blocked terminal, an
+// idle one inside the grace, a job under ten minutes), or a check that read this head. The caller's file answer can
+// still make the row "in the PR"; it then asks for no line.
+export function fixEndedLine({ job = null, terminal = null, idleSince = null, verified = null, head = null, now = Date.now() } = {}) {
   if (!job) return null;
-  if (fixStage({ job, verified, head, working: fixStillWorking({ job, terminalLive, now }) }) !== "ended") return null;
+  if (fixStage({ job, verified, head, working: fixStillWorking({ job, terminal, idleSince, now }) }) !== "ended") return null;
   const target = job.target === "main" ? "a main agent" : job.target === "session" ? "the PR's session" : "a sub-agent";
   return `A fix was sent to ${target}${job.at ? ` ${agoSpan(now - job.at)}` : ""}; it ended without reporting a commit and nothing landed.`;
 }
@@ -502,13 +502,31 @@ export function fixEndedLine({ job = null, terminalLive = false, verified = null
 // How long ago, in words, from a span in ms: "8 min ago", "2 h ago", "3 d ago". review.js ago() reads a time with it.
 export const agoSpan = (ms) => { const m = Math.round(ms / 60000); return !Number.isFinite(m) ? "" : m < 60 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
 
+// How long a fix keeps reading as working after its terminal turns idle: one turn boundary should not flip the row.
+export const FIX_IDLE_GRACE_MS = 120000;
+
+// A terminal's agent status, from the place the caller read it: terminals() gives a plain word ("working", "idle"), while
+// `hc get` gives {app, state}. Null when nothing reports a status (a plain shell, or a harness that reports none).
+export const terminalStatus = (terminal) => {
+  const status = terminal?.status;
+  return typeof status === "string" ? status : status?.state ?? null;
+};
+
 // Whether a fix's agent is still working, the way a run's state is read: a job record stays "running" long after its
-// agent ended (it ends only on apply or discard), so the record alone cannot say. Its terminal alive is the proof
-// (terminalLive: the terminal list says "live"), and a job younger than ten minutes counts as working too: a tab whose
-// terminal could not be identified, or an agent whose terminal the list no longer names. Anything else is gone, and a
-// fix with no reported commit is then read from its file (review.js fileFixHead).
-export const fixStillWorking = ({ job, terminalLive = false, now = Date.now() } = {}) =>
-  Boolean(job && job.state === "running" && ((job.terminal && terminalLive) || (job.at && now - job.at < 600000)));
+// agent ended (it ends only on apply or discard), so the record alone cannot say. Its terminal's own status decides:
+// "working", or "blocked" because the agent waits on the person and its turn is not finished. An "idle" terminal keeps
+// the fix working for a short grace after it went idle (idleSince: review.js records the first frame that saw it), so a
+// turn boundary does not flip the row. A terminal with no status at all (a plain shell, a harness that reports nothing),
+// or one the list no longer names, leaves today's age rule: a job under ten minutes may still report a commit. Anything
+// else is gone, and a fix with no reported commit is then read from its file (review.js fileFixHead).
+export const fixStillWorking = ({ job = null, terminal = null, idleSince = null, now = Date.now() } = {}) => {
+  if (!job || job.state !== "running") return false;
+  const live = terminal && (!terminal.state || terminal.state === "live") ? terminal : null, status = terminalStatus(live);
+  if (status === "working" || status === "blocked") return true;
+  if (status === "idle") return idleSince != null && now - idleSince < FIX_IDLE_GRACE_MS;
+  if (status) return false; // "done" finished while nobody looked: not working; an unknown word is not proof either
+  return Boolean(job.at && now - job.at < 600000);
+};
 
 // What a "fixed" report names: the commit a reviewer can apply, or why there is none. known: whether this clone has
 // that commit (git cat-file; undefined while git has not answered). A report that names no commit, or one this clone
