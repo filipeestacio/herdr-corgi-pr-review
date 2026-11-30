@@ -56,14 +56,14 @@ setShared("pr-review.contexts", {
 
 | Key | Shape | When |
 |---|---|---|
-| `review.open` | `[{url, number, repo, title, context, status: "in-progress" \| "sent", startedAt, lastTouched, headSha, progress: {steps, stepsChecked, files, filesViewed, comments, findingsOpen}, triage: {priority, why, chips}, target}]` | reviews not done, newest first; on every change |
+| `review.open` | `[{url, number, repo, title, context, status: "in-progress" \| "sent", startedAt, lastTouched, headSha, progress: {steps, stepsChecked, files, filesViewed, comments, findingsOpen, findingsInPr}, triage: {priority, why, chips}, target}]` | reviews not done, newest first; on every change. `findingsOpen` is what still needs work before the fix can be in the PR; `findingsInPr` is the fixes the PR already carries that wait on a check (an entry from before that field reads 0) |
 | `review.registry` | `{at, touched: url, entries: [same, done ones too]}` | every registry change (1.5 s after the last edit); for plug-ins that mirror reviews elsewhere (a to-do list, a day plan) |
 | `review.target` | a PR (`{url, repo, number, title, headSha?, context?, …}`) | the PR the review layout shows |
 | `review.meta` | `{url, pending, model, busy, error, shown: {model, cost, exact, mergeRisk, effort}}` | the analysis state and the pending comment count, for the bar |
 | `review.layout` | `"review"` or `"pr-review"` | the review layout's name (`"pr-review"` when another layout already had the name `review`) |
 | `review.worktree` | `{url, head, path}` | the checkout of the PR head |
 | `review.cloneRoots` | `{"<owner>/<repo>": "<parent folder>"}`, newest 50 repositories | a folder picked with "Choose folder…" for that repository's clone; it is the first folder the clone check searches and where the clone goes |
-| `review.mini` | `{kind: "review" \| "explore", head, title, repo, url, mark: {glyph, word, color, security, words} \| null, open, run: "running" \| "done" \| "failed" \| null}` or `null` | the minimized entry as data, for a bar that draws it itself (props `headless`); written by the `mini` part when it changes |
+| `review.mini` | `{kind: "review" \| "explore", head, title, repo, url, mark: {glyph, word, color, security, words} \| null, open, inPr, run: "running" \| "done" \| "failed" \| null}` or `null` | the minimized entry as data, for a bar that draws it itself (props `headless`); written by the `mini` part when it changes. `open` counts the unresolved findings, `inPr` the fixes in the PR that wait on a check |
 | `review.cleanupDay` | `"2026-11-26"`, the local day | when the panel claims the day's clone cleanup, once. `pr-data/cleanup.json` keeps the same day for a restart |
 | `pr-review.setup` | `{at, os, found: {program: path \| null}, auth: {gh, claude}}` | after a Setup check |
 

@@ -431,6 +431,16 @@ assert.ok(["wontfix", "progress", "ready"].every((s) => /: nothing to fix\.$/.te
   assert.deepEqual(c, { total: 5, unresolved: 3, causes: 3, progress: 1, ready: 0, in_pr: 0, verified: 1, wontfix: 1, high: 2, medium: 1, low: 0, security: 2 });
   assert.equal(countLine(c), "3 unresolved: 2 high, 1 medium · 1 fix in progress · 1 verified · 1 won't fix");
   assert.equal(countLine(findingCounts([], () => "open")), "No findings");
+  // A fix the PR carries is not unresolved: it waits on a check, so `in_pr` stands on its own, and the severities,
+  // the causes and the security count are only the unresolved ones.
+  const mix = [{ id: "u1", severity: "high", security: true }, { id: "p1", severity: "medium" }, { id: "r1", severity: "low" },
+    { id: "i1", severity: "high", security: true }, { id: "i2", severity: "medium" }, { id: "v1", severity: "high" }, { id: "w1", severity: "critical" }];
+  const mg = { p1: "progress", r1: "ready", i1: "in_pr", i2: "in_pr", v1: "verified", w1: "wontfix" };
+  const mc = findingCounts(mix, (f) => (f.id === "v1" ? "fixed" : f.id === "w1" ? "dismissed" : "open"), (f) => mg[f.id] ?? null);
+  assert.deepEqual(mc, { total: 7, unresolved: 3, causes: 3, progress: 1, ready: 1, in_pr: 2, verified: 1, wontfix: 1, high: 1, medium: 1, low: 1, security: 1 },
+    "unresolved: Unresolved, Fix in progress and Fix ready; in the PR on its own, and the security count leaves it out");
+  assert.equal(countLine(mc), "3 unresolved: 1 high, 1 medium, 1 low · 1 fix in progress · 1 fix ready · 2 in the PR to verify · 1 verified · 1 won't fix");
+  assert.equal(countLine({ total: 2, unresolved: 0, in_pr: 2 }), "0 unresolved · 2 in the PR to verify", "nothing hidden: a fix in the PR is said beside the zero");
 }
 const fp = fixPrompt([{ id: "a1", severity: "high", reviewer: "codex", file: "a.js", line: 3, end: 4, title: "T", detail: "D", suggestion: "S" }], { number: 7, title: "Fix", url: "u" }, "/r.jsonl");
 assert.ok(fp.includes("[a1] high · codex · `a.js`:3–4: T") && fp.includes(">> /r.jsonl") && fp.includes('"id": "a1"'));
@@ -728,6 +738,12 @@ console.log("ok");
   assert.deepEqual(list.rows.map((r) => [r.ask.id, r.findings.map((x) => x.id), r.unlinked]), [["c1", ["f1", "f4"], false], ["c2", ["f2"], false], ["c3", [], false]], "an ask's findings come from its own list and from the findings' criteria");
   assert.deepEqual(list.extra.map((r) => r.ask.id), ["x1"]);
   assert.deepEqual(list.other.map((x) => x.id), ["f3"], "not in the task: unresolved, no security, linked to no ask");
+  // The page hands taskList the findings that still need work (review.js openFindings): a fix the PR carries is not an
+  // unresolved security finding, nor an "other" one, so the verdict and Before merge count it as a fix in the PR.
+  const prSec = f("s9", "high", { security: true }), withPr = [...all, prSec], live = withPr.filter((x) => x.id !== "s9" && !["fixed", "dismissed"].includes(statusOf(x)));
+  const tl = taskList(asks, withPr, [], statusOf, live);
+  assert.deepEqual([tl.security.map((x) => x.id), tl.other.map((x) => x.id)], [["s1"], ["f3"]], "an in-PR security fix is outside both lists");
+  assert.deepEqual(taskList(asks, withPr, [], statusOf).security.map((x) => x.id), ["s1", "s9"], "without the list, the status decides, as before");
   assert.equal(taskHead(list), "0 of 2 acceptance criteria met, 1 extra");
   // The groups of criteria: the acceptance criteria and the rest; a group all met folds to one line.
   const { criteriaGroups } = await import("./pr.js");
@@ -747,6 +763,13 @@ console.log("ok");
   assert.equal(verdictParts(taskList(asks, [f("a", "high", { security: true }), f("b", "low", { security: true }), f("c", "low", { security: true })], [], statusOf), {})[0].short, "⛨ 1 high");
   assert.equal(verdictParts(taskList([], [f("a", "low", { security: true }), f("b", "low", { security: true })], [], statusOf), {})[0].short, "⛨ 2");
   assert.deepEqual(verdictParts(list, counts, { failed: 1, toVerify: 2 }).slice(2).map((p) => [p.key, p.text, p.tone]), [["checks", "1 check failed", "plain"], ["verify", "2 fixes to verify", "plain"]]);
+  // A fix the PR carries, not verified: it is not unresolved, and the verdict says it as one clause, whatever else the
+  // line counts. With nothing else to count it is the findings part, beside the zero.
+  assert.deepEqual(verdictParts(taskList([], [], [], statusOf), { unresolved: 0, in_pr: 2 }).map((p) => [p.key, p.text, p.tone]), [["findings", "0 unresolved · 2 in the PR to verify", "plain"]]);
+  assert.deepEqual(verdictParts(taskList([], [], [], statusOf), { unresolved: 1, medium: 1, in_pr: 2 }).map((p) => [p.text, p.tone]), [["1 unresolved finding · 2 in the PR to verify", "plain"]]);
+  assert.deepEqual(verdictParts(list, { ...counts, in_pr: 2 }).map((p) => [p.key, p.text]), [["security", "1 security cause, high (assumed reachable)"], ["criteria", "0 of 2 acceptance criteria met"], ["in_pr", "2 in the PR to verify"]],
+    "with a security cause and criteria speaking, the fixes in the PR keep a clause, so a verdict for them says what is missing");
+  assert.deepEqual(verdictParts(taskList([asks[2]], [], [], statusOf), { unresolved: 0, security: 0, in_pr: 2 }).map((p) => [p.key, p.text]), [["criteria", "1 of 1 criteria met"], ["in_pr", "2 in the PR to verify"]]);
   assert.equal(certaintyLine(all[0]), "Assumed, not checked · only if no token set and no authorizer");
   assert.equal(certaintyLine(f("x", "low", { certainty: "derived" })), "Derived from the code");
   assert.deepEqual([["The caller passes auth"], ["SQS redelivery"]].map((preconditions) => certaintyLine(f("x", "low", { preconditions }))), ["only if the caller passes auth", "only if SQS redelivery"]);
@@ -787,6 +810,13 @@ console.log("ok");
   assert.equal(verdictAction(bm.filter((r) => r.kind === "verify")), "Approve after verifying the fixes");
   assert.equal(verdictAction([{ kind: "overlap" }]), "Approve");
   assert.equal(verdictAction([]), "Approve");
+  // A fix the PR carries is no unresolved finding: it comes as one clause, and it waits on a check, not on a change.
+  const inPr = mergeBlockers({ inPr: [{ id: "i1" }, { id: "i2" }] });
+  assert.deepEqual(inPr.map((r) => [r.kind, r.title]), [["in_pr", "2 fixes in the PR, not verified yet"]]);
+  assert.doesNotMatch(inPr[0].why, /unresolved/i);
+  assert.equal(mergeBlockers({ inPr: [{ id: "i1" }] })[0].title, "1 fix in the PR, not verified yet");
+  assert.equal(verdictAction([{ kind: "in_pr" }]), "Approve after verifying the fixes", "the fix is there: only the check is missing");
+  assert.deepEqual(beforeMerge({ list: taskList([], [], [], statusOf), findings: [], blockers: inPr, statusOf }).map((r) => [r.kind, r.title]), [["in_pr", "2 fixes in the PR, not verified yet"]]);
   // Not checked: an area one run checked is not counted; assumptions; how far the security review got.
   const nc = notChecked({ ai: { scope: { checked: [{ area: "secrets", result: "not_checked" }, { area: "personal_data", result: "not_checked" }] } }, runs: { security: { state: "done", count: 0, scope: { checked: [{ area: "secrets", result: "clean" }] } } }, open: all });
   assert.deepEqual([nc.areas, nc.assumptions.map((x) => x.id), nc.security], [["personal data"], ["s1"], "no findings"]);

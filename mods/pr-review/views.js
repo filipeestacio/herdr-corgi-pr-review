@@ -45,13 +45,23 @@ export function riskSignal({ analysis = null, findings = null, status = null } =
     form: signOf(open.some(isSecurity) ? open.filter(isSecurity) : open).form, words: signWords(open) };
 }
 
+// "0 unresolved · 2 in the PR to verify": a review's findings, from the review's own counts (review.js progressNow,
+// pr.js findingCounts): what still needs work before the fix can be in the PR, then the fixes the PR already carries
+// that only a check is missing. The panel's chip and the minimized chip use this, so neither hides an in-PR fix; "" when
+// the review has no finding left to name.
+export const findingsShort = (p = {}) => (!(p.findingsOpen || p.findingsInPr) ? "" : [`${p.findingsOpen || 0} unresolved`,
+  p.findingsInPr ? `${p.findingsInPr} in the PR to verify` : null].filter(Boolean).join(" · "));
+// The same two numbers with nouns, for the review's own line: "11 unresolved findings · 2 in the PR to verify".
+const findingsText = (p = {}) => (!(p.findingsOpen || p.findingsInPr) ? "" : [`${p.findingsOpen || 0} ${p.findingsOpen === 1 ? "unresolved finding" : "unresolved findings"}`,
+  p.findingsInPr ? `${p.findingsInPr} in the PR to verify` : null].filter(Boolean).join(" · "));
+
 // "0/6 layers · 2/9 files · 1 comment · 11 unresolved findings" for a review in progress (open-reviews.json `progress`,
 // whose fields keep their names: steps, stepsChecked).
 export function progressText(p = {}) {
   const n = (count, one, many) => (count ? `${count} ${count === 1 ? one : many}` : null);
   return [p.steps ? `${p.stepsChecked ?? 0}/${p.steps} layers` : null, p.files ? `${p.filesViewed ?? 0}/${p.files} files` : null,
     n(p.comments, "comment", "comments"), n(p.replies, "reply", "replies"), p.fixedThreads ? `${p.fixedThreads} fixed` : null,
-    n(p.findingsOpen, "unresolved finding", "unresolved findings")].filter(Boolean).join(" · "); // the review's word for them
+    findingsText(p)].filter(Boolean).join(" · "); // the review's word for them
 }
 
 // "3 pending comments in 2 files": what "Finish your review" would take along.
@@ -1312,13 +1322,15 @@ export const probedText = (f) => (f?.certainty === "confirmed" && f?.probed ? ` 
 // "Before merge" counted by what decides it, one number per group, in the rows' order: "⛨ 2 security", "9 findings on
 // 3 criteria" (the rows that break a criterion and how many criteria they break; a criterion nothing stands for is
 // "1 criterion without a finding"), "5 resilience blockers", "14 high" (the other findings by severity), "2 checks",
-// "1 fix to verify", "1 overlapping PR". Every number counts rows, so the numbers of a line add up to the rows it
-// speaks of ("16 more: …"). rows: review.js mergeRows (pr.js beforeMerge and the Resilience run's rows). -> [{key, n, text}]
+// "1 fix to verify", "1 fix in the PR", "1 overlapping PR". Every number counts rows, so the numbers of a line add up
+// to the rows it speaks of ("16 more: …"). rows: review.js mergeRows (pr.js beforeMerge and the Resilience run's rows).
+// -> [{key, n, text}]
 const mergeKey = (r) => (r.kind === "security" ? "security" : r.kind === "criterion" || r.kind === "ask" ? "criteria" : r.kind === "resilience" ? (r.path ? "resilience" : "blind")
-  : r.kind === "finding" ? `sev-${r.finding?.severity ?? "high"}` : r.kind === "verify" || r.kind === "overlap" ? r.kind : "checks");
+  : r.kind === "finding" ? `sev-${r.finding?.severity ?? "high"}` : r.kind === "verify" || r.kind === "in_pr" || r.kind === "overlap" ? r.kind : "checks");
 export function mergeGroups(rows) {
   const say = { security: (n) => `⛨ ${n} security`, resilience: (n) => `${n} resilience ${n === 1 ? "blocker" : "blockers"}`, // the verdict line's word for the same paths
-    blind: (n) => `${n} not observable`, verify: (n) => `${n} ${n === 1 ? "fix" : "fixes"} to verify`, overlap: (n) => `${n} overlapping ${n === 1 ? "PR" : "PRs"}`, checks: (n) => `${n} ${n === 1 ? "check" : "checks"}` };
+    blind: (n) => `${n} not observable`, verify: (n) => `${n} ${n === 1 ? "fix" : "fixes"} to verify`, in_pr: (n) => `${n} ${n === 1 ? "fix" : "fixes"} in the PR`,
+    overlap: (n) => `${n} overlapping ${n === 1 ? "PR" : "PRs"}`, checks: (n) => `${n} ${n === 1 ? "check" : "checks"}` };
   const crit = (n) => `${n} ${n === 1 ? "criterion" : "criteria"}`;
   const criteria = (l) => {
     const fs = l.filter((r) => r.kind === "criterion"), a = l.length - fs.length, c = new Set(fs.flatMap((r) => (r.asks?.length ? r.asks : [r.ask]).filter(Boolean).map((x) => x.id))).size;

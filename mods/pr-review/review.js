@@ -14,7 +14,7 @@ import { v_flex, h_flex, Scrollbar, TextView, v_virtual_list, VirtualListScrollH
 import { exec, hc, run, focused, pickFolder, theme, settings, readTextFile, writeTextFile, shared, setShared, appHome, nextCommand, watchFolder, openOverlay, closeOverlay, props, home, placement } from "herdr";
 import { spaces, agents, terminals, watch } from "./live.js";
 import { hostOfLink, parseLink, hostWord, hostLong } from "./host.js"; // never straight from Herdr (live.js says why)
-import { parseReports, findingStatus, fixStage, fixEndedLine, landedByFile, fixStillWorking, terminalStatus, FIX_IDLE_GRACE_MS, fixJump, reportCommit, reportTip, findingGroup, selectableStage, stageNoFix, FINDING_GROUPS, GROUP_WORD, mergeFindings, findingCounts, countLine, runsOf, runIsStale, fixPrompt, hash, touchReview, expireReviews, resumeFields, itemKeys, expandTabs, tokenAt, agoSpan } from "./pr.js";
+import { parseReports, findingStatus, fixStage, fixEndedLine, landedByFile, fixStillWorking, terminalStatus, FIX_IDLE_GRACE_MS, fixJump, reportCommit, reportTip, findingGroup, OPEN_GROUPS, selectableStage, stageNoFix, FINDING_GROUPS, GROUP_WORD, mergeFindings, findingCounts, countLine, runsOf, runIsStale, fixPrompt, hash, touchReview, expireReviews, resumeFields, itemKeys, expandTabs, tokenAt, agoSpan } from "./pr.js";
 import { agentArgs, harnessProfile, harnessAgent, pendingWaitNote, tabTaskDelivery } from "./pr.js"; // a new agent tab: the harness profile's own command, else Claude Code
 import { startAgentTab } from "./agent-tab.js"; // starts it and gets the text there (an argument, or a send once the agent reports ready)
 import * as C from "./context.js";
@@ -37,7 +37,7 @@ import { visualPlan, laidOut } from "./stack.js";
 import { factRows, findingAnchor, rangeMarks, wrapCount, mdHeight, SEVERITY_SCALE } from "./views.js";
 import { ghMd, mdBlocks } from "./views.js"; // GitHub comments as GitHub shows them
 import { wrapCode, codeCols, sliceSpans } from "./views.js"; // long lines wrap
-import { rowMarks, riskOfCounts, placeOf, patchSymlink } from "./views.js"; // the minimized chip's mark, from the registry entry; a card's place
+import { rowMarks, riskOfCounts, placeOf, patchSymlink, findingsShort } from "./views.js"; // the minimized chip's mark, from the registry entry; a card's place
 import { editorFor, editorMark, editorLink, editorCommand, openEditorMenu, editorFull, editorMenuTip } from "./editor-view.js"; // "Open in <Editor>"
 import { pageBadge, signOf, signEl } from "./views.js"; // one sign for severity and certainty: nav rows, the bar, rows, chips
 import { pairRows, pairSide, HALF_GUTTER, diffModeOf, oneSided, stackOf, chipAt, textW } from "./views.js"; // side by side; the bar's stack
@@ -539,7 +539,9 @@ export function renderMini(run = null) {
     // a broken character in a chip this small.
     .children(rowMarks(open?.risk, null).map((m) => div().id("rv-mini-risk").tooltip(`The highest severity among this review's unresolved findings${m.words ? `: ${m.words}` : ""}`).flex_none().px(5).rounded(4).text_size(TYPE.small)
       .text_color(t[m.color] ?? t.muted).bg((t[m.color] ?? t.muted) + "26").child(m.text)))
-    .when(Boolean(open?.progress?.findingsOpen), (e) => e.child(div().flex_none().text_color(t.muted).child(`${open.progress.findingsOpen} unresolved`))),
+    // The review's own numbers, as the panel's chip shows them: a fix the PR carries is said, not hidden because it is
+    // no longer unresolved.
+    .when(Boolean(findingsShort(open?.progress)), (e) => e.child(div().id("rv-mini-n").flex_none().text_color(t.muted).child(findingsShort(open?.progress)))),
     { resumeTip: "Back to the review, where you left it", resume: () => startReview(pr),
       closeTip: "Remove this chip. The review stays in progress with its comments; the panel's In progress resumes it.", closeLabel: "Remove the minimized review's chip" });
 }
@@ -555,7 +557,8 @@ export function miniModel(min, openList, run = null) {
   if (!pr) return null;
   const o = (openList ?? []).find((r) => r.url === pr.url), m = rowMarks(o?.risk, null)[0] ?? null;
   return { kind: "review", head: `Review #${pr.number ?? ""}`, title: pr.title ?? null, repo: pr.repo ?? null, url: pr.url ?? null,
-    mark: m && { glyph: m.glyph, word: m.word, color: m.color, security: m.security, words: m.words }, open: o?.progress?.findingsOpen || 0, run: null };
+    mark: m && { glyph: m.glyph, word: m.word, color: m.color, security: m.security, words: m.words }, open: o?.progress?.findingsOpen || 0,
+    inPr: o?.progress?.findingsInPr || 0, run: null };
 }
 // What the chip's Resume does, for a bar that asks through shared "review.resume".
 export function resumeMini() {
@@ -1236,10 +1239,10 @@ export const ReviewMode = {
   },
 
   progressNow() {
-    const steps = this.ai?.steps ?? [];
+    const steps = this.ai?.steps ?? [], c = this.counts();
     const th = TH.threadCounts(this.threads(), this.replies, this.gh);
     return { steps: steps.length, stepsChecked: steps.filter((s) => this.done(s)).length, files: this.patch?.length ?? 0, filesViewed: this.prog.seen.size,
-      comments: this.comments.length, threads: th.threads, replies: th.replies, fixedThreads: th.fixed, findingsOpen: this.counts().unresolved };
+      comments: this.comments.length, threads: th.threads, replies: th.replies, fixedThreads: th.fixed, findingsOpen: c.unresolved, findingsInPr: c.in_pr };
   },
 
   // This PR in pr-data/open-reviews.json (and shared "review.open"), 1.5 s after the last change: opened, worked on,
@@ -1520,9 +1523,9 @@ export const ReviewMode = {
     return this.order === "reading" ? read : this.focusOrder(read).list;
   },
   focusOrder(read = [...(this.ai?.steps ?? [])].sort((a, b) => a.order - b.order)) {
-    const deps = [this.ai, this.find.list, this.byId, read.length];
+    const deps = [this.ai, this.find.list, this.byId, read.length], split = this.findingsByGroup();
     if (!this.focusOf || this.focusOf.deps.some((d, i) => d !== deps[i])) {
-      const list = byFocus(read, (s) => this.layerFindings(s).filter((f) => OPEN_ST.includes(this.fstatus(f))));
+      const list = byFocus(read, (s) => this.layerFindings(s).filter((f) => split.openIds.has(f.id)));
       this.focusOf = { deps, list, differs: list.some((s, i) => s !== read[i]) };
     }
     return this.focusOf;
@@ -1623,6 +1626,13 @@ export const ReviewMode = {
   layerFindings(s) {
     const files = new Set(this.filesOf(s)), own = new Set((s.findings ?? []).map((x) => x.id));
     return this.findings().filter((f) => f.ids.some((id) => own.has(id)) || (!f.step && files.has(f.file)));
+  },
+  // A layer's findings split as its rows word them: open (the groups that still need work) for its count, inPr (the
+  // fixes the PR carries, waiting on a check) for its tooltip, so neither hides the other. m: the review's split
+  // (findingsByGroup), which a list of layers asks once and passes down; a layer only takes its share of it.
+  layerCounts(s, m = this.findingsByGroup()) {
+    const fs = this.layerFindings(s);
+    return { open: fs.filter((f) => m.openIds.has(f.id)), inPr: fs.filter((f) => m.inPrIds.has(f.id)) };
   },
   // The fix a finding was sent to: its newest job, also once applied or discarded.
   fixJob(f) { return [...this.fixes()].reverse().find((j) => j.items.some((x) => f.ids.includes(x.id))) ?? null; },
@@ -3912,7 +3922,10 @@ export const ReviewMode = {
   },
   showCountsNow() {
     const agents = Object.values(this.replies ?? {}).reduce((n, r) => n + r.length, 0);
-    return TH.showCounts({ rows: this.commentRowsNow(), findings: this.counts().unresolved, agents });
+    // The findings drawn under the lines are the unresolved ones and the fixes the PR carries (a fix in progress or
+    // ready too, for its status): the count the switch shows, so it never reads 0 beside cards that are there.
+    const c = this.counts();
+    return TH.showCounts({ rows: this.commentRowsNow(), findings: c.unresolved + c.in_pr, agents });
   },
   // The one filter for what sits under the diff's lines and in the Comments list, as chips with counts (the bar only).
   // Findings carries the Findings tab's number, or says whether anything has looked for findings yet; a kind of
@@ -4112,9 +4125,10 @@ export const ReviewMode = {
 
   // ---- render: the left column
 
-  stepRow(s, i, t) {
+  stepRow(s, i, t, split = null) {
     const on = i === this.cur && !this.page, done = this.done(s), files = this.filesOf(s), seen = files.filter((p) => this.prog.seen.has(p)).length;
-    const list = on && !s.pseudo, w = worst(this.layerFindings(s).filter((f) => OPEN_ST.includes(this.fstatus(f)))), n = (k) => `${k} unresolved ${k === 1 ? "finding" : "findings"}`;
+    const list = on && !s.pseudo, lc = this.layerCounts(s, split ?? undefined), w = worst(lc.open), n = (k) => `${k} unresolved ${k === 1 ? "finding" : "findings"}`,
+      inPr = lc.inPr.length ? ` · ${lc.inPr.length} ${lc.inPr.length === 1 ? "fix" : "fixes"} in the PR, not verified yet` : "";
     const acc = s.pseudo ? null : layerAccess(this.ai?.access, files); // a way in or a right this layer adds, finding or not
     // Title and marks only: the layer's sentence is in its head over the code (once it is open) and in this tooltip.
     return v_flex().id(`rv-step-${i}`).tooltip(`${s.why ? `${plain(s.why)} ` : ""}Click to open this layer: its explanation, flows and changed code.`).flex_none().px(10).py(8).gap(6).rounded(8).cursor_pointer().when(on, (e) => e.bg(t.selected)).hover((st) => st.bg(t.hover))
@@ -4128,7 +4142,7 @@ export const ReviewMode = {
         .when(Boolean(w?.security), (e) => e.child(div().id(`rv-sec-${i}`).tooltip(`${w.security} of them ${w.security === 1 ? "is a security finding" : "are security findings"}${w.signWords ? `: ${w.signWords}` : ""}${acc ? `. ${acc.text}` : ""}`).flex_none().text_size(TYPE.body).child(signEl(div, t, w.sign, "⛨"))))
         // Without a security finding the mark still says what the layer opens: not red (red is for findings).
         .when(Boolean(acc) && !w?.security, (e) => e.child(div().id(`rv-acc-${i}`).tooltip(acc.text).flex_none().text_size(TYPE.small).text_color(t.ansi3).child(acc.entries ? "⛨ Way in" : "⛨ Rights")))
-        .when(Boolean(w), (e) => e.child(badge(t, w.label, t[SEV[w.severity]] ?? t.ansi1).id(`rv-risk-${i}`).tooltip(`${n(w.total)} in this layer: ${w.words}`))))
+        .when(Boolean(w), (e) => e.child(badge(t, w.label, t[SEV[w.severity]] ?? t.ansi1).id(`rv-risk-${i}`).tooltip(`${n(w.total)} in this layer: ${w.words}${inPr}`))))
       .when(!list && files.length > 0, (e) => e.child(div().pl(26).text_size(TYPE.small).text_color(t.muted).child(`${seen} of ${files.length} ${files.length === 1 ? "file" : "files"} viewed`)))
       // The open layer: its files, each with the same "Viewed" tick as in the Files tab (a long list: its first ones).
       .when(list, (e) => e.child(v_flex().pl(22).children(files.slice(0, LAYER_FILES).map((p, k) => h_flex().id(`rv-lfile-${i}-${k}`).tooltip("Tick this file as viewed; the layer is ticked once all its files are").accessibility_label("Viewed")
@@ -4196,8 +4210,22 @@ export const ReviewMode = {
   // ---- the left column: the Analysis tab (its pages, what needs attention, the layers), the pages
 
   checksNow() { return preMergeChecks({ title: this.pr?.title ?? this.prSel?.title, rules: realRules(this.ai?.rules ?? []), ctx: this.ctx }); }, // the criteria count once, as criteria
-  openFindings() { return this.perFindings("open", (fs) => fs.filter((f) => OPEN_ST.includes(this.fstatus(f)))); },
-  blockersNow(checks = this.checksNow()) { return mergeBlockers({ checks, findings: this.openFindings(), unverified: this.verifyList().length, related: this.ctx, sent: (f) => this.fstatus(f) === "progress" }); },
+  // The findings that still need work before the fix can be in the PR (the tab's Unresolved, Fix in progress and Fix
+  // ready), and the fixes the PR head already carries that no check has read (the tab's In the PR). Nothing more has to
+  // be written for the second kind, only a check is missing: counts().in_pr counts it, Before merge names it as a fix in
+  // the PR. Split once per change: the stage map is the only input (its own deps carry the statuses, the reports, the
+  // head and the fixes, and a row change only moves a finding between Unresolved and Unresolved, line changed). The id
+  // sets let a layer take its share without asking fgroup per finding again.
+  findingsByGroup() {
+    const stages = this.stages(), memo = this.byGroupMemo;
+    if (memo && memo.stages === stages) return memo;
+    const open = [], inPr = [];
+    for (const f of this.findings()) { const g = this.fgroup(f); if (OPEN_GROUPS.includes(g)) open.push(f); else if (g === "in_pr") inPr.push(f); }
+    return (this.byGroupMemo = { stages, open, inPr, openIds: new Set(open.map((f) => f.id)), inPrIds: new Set(inPr.map((f) => f.id)) });
+  },
+  openFindings() { return this.findingsByGroup().open; },
+  inPrFindings() { return this.findingsByGroup().inPr; },
+  blockersNow(checks = this.checksNow()) { return mergeBlockers({ checks, findings: this.openFindings(), inPr: this.inPrFindings(), unverified: this.verifyList().length, related: this.ctx, sent: (f) => this.fstatus(f) === "progress" }); },
   // The triage for this PR (pr.js triageOf, no LLM), for the registry and its consumers.
   triageNow() {
     const lines = (this.patch ?? []).reduce((n, f) => n + f.add + f.del, 0);
@@ -4223,7 +4251,7 @@ export const ReviewMode = {
     const f = r.finding;
     if (f) { this.openFinding(f); this.jumpTo(`${f.file}:${f.line}`, cx); }
     else if (r.kind === "ask") { this.page = "overview"; (this.askOpen ??= new Set()).add("crit"); this.askOpen.add(r.ask.id); }
-    else if (r.kind === "verify") this.tab = "findings";
+    else if (r.kind === "verify" || r.kind === "in_pr") this.tab = "findings";
     else if (r.kind === "overlap" && r.url) this.openRelated({ url: r.url }, cx);
     else if (r.kind === "resilience") { this.page = "res"; this.resOpen = r.path; }
     else { this.page = "overview"; this.rulesOpen = true; }
@@ -4232,7 +4260,7 @@ export const ReviewMode = {
   // The box above the layers: the first few blockers, one line each. Folded to its heading while a layer is open
   // (attFold: your own click on the heading, until another page or layer view opens).
   attentionBox(t, list, folded) {
-    const shown = mergeFirst(list, 5, (a) => a.row), rest = list.filter((a) => !shown.includes(a)), SYM = { criterion: "✗", ask: "○", verify: "↻", overlap: "⇄", resilience: "↯" };
+    const shown = mergeFirst(list, 5, (a) => a.row), rest = list.filter((a) => !shown.includes(a)), SYM = { criterion: "✗", ask: "○", verify: "↻", in_pr: "↻", overlap: "⇄", resilience: "↯" };
     return v_flex().flex_none().p(10).gap(4).rounded(8).border_1().border_l(3).border_color(t.ansi3).bg(t.ansi3 + "10")
       .child(h_flex().id("rv-att-head").tooltip(folded ? "Show what stands in the way of a merge" : "Fold this list").flex_wrap().gap(6).items_center().cursor_pointer().text_size(TYPE.small)
         .on_click((_e, cx) => { this.attFold = !folded; cx.notify(); })
@@ -4323,7 +4351,7 @@ export const ReviewMode = {
   },
 
   stepsPane(t, cx) {
-    const steps = this.steps(), ai = this.ai, m = model(), all = this.patch ?? [], viewed = all.filter((f) => this.prog.seen.has(f.path)).length;
+    const steps = this.steps(), ai = this.ai, m = model(), all = this.patch ?? [], viewed = all.filter((f) => this.prog.seen.has(f.path)).length, split = this.findingsByGroup();
     const run = (label) => div().id("rv-run").tooltip("Starts the AI analysis: one model call, it can take several minutes").px(12).h(30).flex().items_center().rounded(8).text_size(TYPE.body).bg(t.solid).text_color(t.solid_foreground)
       .cursor_pointer().on_click((_e, cx) => this.loadAi(cx, "run")).child(label);
     const attention = this.prSel ? this.attention() : [];
@@ -4386,7 +4414,7 @@ export const ReviewMode = {
         .child(v_flex().id("rv-steps-left").absolute().inset_0().overflow_y_scroll().track_scroll(this.leftScroll).p(8).gap(4)
           .child(h_flex().flex_none().mt(2).px(10).gap(8).items_center().text_size(TYPE.small).font_semibold().text_color(t.muted)
             .child(div().flex_1().child("LAYERS")).child(div().id("rv-lv-seen").tooltip("Files you ticked as viewed; a layer is ticked once all its files are").child(`${viewed} of ${all.length} files viewed`)))
-          .children(steps.map((s, i) => this.stepRow(s, i, t))))
+          .children(steps.map((s, i) => this.stepRow(s, i, t, split))))
         .child(Scrollbar.vertical("rv-steps-left").absolute().inset_0()));
   },
 
@@ -4680,11 +4708,12 @@ export const ReviewMode = {
       .when(layers.length > 0, (e) => e.child(v_flex().gap(2)
         .child(div().pt(4).text_size(TYPE.small).font_semibold().text_color(t.muted).child("LAYERS ON THIS CODE"))
         .children(layers.map((s, j) => {
-          const fs = this.layerFindings(s).filter((f) => OPEN_ST.includes(this.fstatus(f))), top = fs[0]?.severity; // findings() sorts by severity
+          const lc = this.layerCounts(s), fs = lc.open, top = fs[0]?.severity, // findings() sorts by severity
+            inPr = lc.inPr.length ? ` · ${lc.inPr.length} ${lc.inPr.length === 1 ? "fix" : "fixes"} in the PR, not verified yet` : "";
           return h_flex().id(`rv-acl-${j}`).gap(8).items_center().px(6).py(3).rounded(6).text_size(TYPE.body).cursor_pointer().hover((x) => x.bg(t.hover)).tooltip("Go to this layer in the Layers view")
             .on_click((_e, cx) => { this.goStep(this.steps().indexOf(s), cx); cx.notify(); })
             .child(div().min_w(0).truncate().child(plain(s.title)))
-            .when(fs.length > 0, (x) => x.child(badge(t, `${top[0].toUpperCase()}${top.slice(1)} · ${fs.length}`, t[SEV[top]] ?? t.muted).id(`rv-acl-n${j}`).tooltip(`${fs.length} unresolved ${fs.length === 1 ? "finding" : "findings"} in this layer, the highest is ${top}`)))
+            .when(fs.length > 0, (x) => x.child(badge(t, `${top[0].toUpperCase()}${top.slice(1)} · ${fs.length}`, t[SEV[top]] ?? t.muted).id(`rv-acl-n${j}`).tooltip(`${fs.length} unresolved ${fs.length === 1 ? "finding" : "findings"} in this layer, the highest is ${top}${inPr}`)))
             .child(div().flex_1())
             .child(div().flex_none().text_size(TYPE.small).text_color(t.accent).child("Open layer →"));
         }))));
@@ -6254,7 +6283,8 @@ export const ReviewMode = {
     };
     // A row of "Before merge": its symbol, what it is, the criteria it breaks, how sure, where.
     const SYM = { security: ["⛨", t.ansi1, "Security finding"], criterion: ["✗", t.foreground, "Finding that breaks a criterion"], finding: ["!", t.foreground, "High finding"], ask: ["○", t.foreground, "Criterion not met"],
-      conflict: ["✗", t.foreground, "Merge conflict"], ci: ["✗", t.foreground, "Failed CI check"], rule: ["✗", t.foreground, "Failed repo rule"], verify: ["↻", t.ansi3, "Fix to verify"], overlap: ["⇄", t.muted, "Overlapping PR"],
+      conflict: ["✗", t.foreground, "Merge conflict"], ci: ["✗", t.foreground, "Failed CI check"], rule: ["✗", t.foreground, "Failed repo rule"], verify: ["↻", t.ansi3, "Fix to verify"],
+      in_pr: ["↻", t.ansi3, "Fix in the PR, not verified yet"], overlap: ["⇄", t.muted, "Overlapping PR"],
       resilience: ["↯", t.foreground, "Resilience: a way a failure spreads"] };
     const mergeRow = (r, k) => {
       const f = r.finding, id = `rv-bm-${k}`, [sym, col, kindWord] = SYM[r.kind] ?? ["·", t.muted, ""], breaks = r.asks.map((a) => a.short || plain(a.text));
@@ -6279,7 +6309,7 @@ export const ReviewMode = {
     const shown = open("bm-all") ? rows : mergeFirst(rows, 5), groups = mergeGroups(rows), hidden = rows.filter((r) => !shown.includes(r));
     // Its head has no counts by group: the verdict line two lines up says them (security, criteria, resilience), the
     // line under the five rows counts the rest by group. The counts in full are the head's tooltip.
-    out.push(head("rv-bm", "Before merge", `What stands before the merge, most urgent first: security, the findings that break a criterion, criteria not met, then failed checks, fixes to verify and overlapping PRs.${groups.length ? `\n${rows.length} here: ${groups.map((p) => p.text).join(", ")}.` : ""}`));
+    out.push(head("rv-bm", "Before merge", `What stands before the merge, most urgent first: security, the findings that break a criterion, criteria not met, then failed checks, fixes to verify, fixes in the PR to verify and overlapping PRs.${groups.length ? `\n${rows.length} here: ${groups.map((p) => p.text).join(", ")}.` : ""}`));
     if (Boolean(task.note)) out.push(div().px(6).pb(4).text_size(TYPE.small).text_color(t.ansi3).truncate().child(task.note));
     if (!rows.length) out.push(div().px(6).text_size(TYPE.body).text_color(t.muted).child(ai ? "Nothing stands before the merge." : "No analysis yet: the reviewers' findings are below."));
     out.push(...shown.map(mergeRow));
@@ -6426,7 +6456,7 @@ export const ReviewMode = {
     return v_flex().flex_1().min_h(0)
       .child(v_flex().flex_none().px(14).py(10).gap(8).border_b(1).border_color(t.border)
         // How this number comes about: in short under it, as a sentence with every source in its help text.
-        .child(h_flex().gap(8).items_start().child(div().id("rv-fcount").flex_1().min_w(0).whitespace_normal().tooltip(`${funnelLine(fun, name)} The state comes from git: a finding stays unresolved until a check reads the PR head and finds it fixed.`).text_size(TYPE.body).font_semibold().child(countLine(c)))
+        .child(h_flex().gap(8).items_start().child(div().id("rv-fcount").flex_1().min_w(0).whitespace_normal().tooltip(`${funnelLine(fun, name)} The state comes from git: a finding is unresolved until its fix is in the PR, and a check on the PR head moves it to Verified.`).text_size(TYPE.body).font_semibold().child(countLine(c)))
           .when(Boolean(this.prSel), (e) => e.child(this.mdButton(t, "rv-md-f"))))
         .when(Boolean(funnelShort(fun)), (e) => e.child(div().id("rv-ffunnel").tooltip(funnelLine(fun, name)).mt(-6).truncate().text_size(TYPE.small).text_color(t.muted).child(funnelShort(fun))))
         // The sources are counts, not switches: a line of text (framed chips read as a second filter beside the bar's
@@ -6957,7 +6987,7 @@ export const ReviewMode = {
           .child(h_flex().flex_none().flex_wrap().p(8).gap(6).border_b(1).border_color(t.border)
             .child(tabBtn("files", `Files · ${this.shown().patch.length}`)).child(tabBtn("steps", this.analysisLabel(t)))
             .child(tabBtn("comments", `Comments${this.commentRowsNow().length ? ` · ${this.commentRowsNow().length}` : ""}`))
-            .child(tabBtn("findings", `Findings${this.findings().length ? ` · ${this.counts().unresolved}` : ""}`)))
+            .child(tabBtn("findings", `Findings${this.findings().length ? ` · ${this.counts().unresolved + this.counts().in_pr}` : ""}`)))
           .child(this.tab === "steps" ? this.stepsPane(t, cx) : this.tab === "findings" ? this.findingsPane(t) : this.tab === "comments" ? this.commentsPane(t) : this.filesPane(t)))
         .child(this.splitter(t))
         .child(v_flex().flex_1().min_w(0).h_full().relative()
@@ -7006,7 +7036,9 @@ export const ReviewMode = {
 
   // ---- the Overview page's helpers
 
-  taskNow() { return taskList(this.ai?.asks ?? [], this.findings(), this.ai?.unlinked ?? [], (f) => this.fstatus(f)); },
+  // open: the findings that still need work, so a fix the PR carries is not counted as an unresolved security finding
+  // or an "other" one (Before merge, the verdict, the task check).
+  taskNow() { return taskList(this.ai?.asks ?? [], this.findings(), this.ai?.unlinked ?? [], (f) => this.fstatus(f), this.openFindings()); },
   toggleAsk(id) { if (!(this.askOpen ??= new Set()).delete(id)) this.askOpen.add(id); }, // the open rows of the task check
   // The verdict line's parts (pr.js verdictParts), for the Overview and the bar's excerpt alike; the Resilience run's
   // blockers as a part of their own ("↯ 2 resilience blockers", their reasons in its tooltip).
@@ -7167,12 +7199,12 @@ export const ReviewMode = {
     const m = this.mdNow(), layer = this.steps()[this.cur], one = this.findingById(this.ffocus);
     const rows = this.mergeRows();
     return { finding: () => findingMd(one, { ...base, status: statusOf(one), asks, stepsOf: (f) => findingSteps(f, this.find.status[f.id], { report: this.find.reports[f.id], facts: this.fixFacts(f), stage: this.fstage(f) }) }),
-      findings: () => findingsMd(findings, { ...base, statusOf, asks, notes: this.openSugs(), sources: this.findingSources().map((x) => x.text) }),
+      findings: () => findingsMd(findings, { ...base, statusOf, stageOf: (f) => this.fstage(f), asks, notes: this.openSugs(), sources: this.findingSources().map((x) => x.text) }),
       layer: () => layerMd(layer, { ...base, n: this.cur + 1, files: this.filesOf(layer), findings: this.layerFindings(layer), statusOf, open: this.openFindings(), deps: this.stepDeps(layer).map(([d]) => plain(d.title)),
         access: layerAccess(ai?.access, this.filesOf(layer))?.text ?? null, hunks: this.present(layer).map((id) => this.byId.get(id)).filter(Boolean).map((h) => ({ path: h.path, rows: h.rows })) }),
       arch: () => architectureMd({ ...base, ai, findings, statusOf, impact: this.impactNow(), infra: this.exMode ? null : this.infra, schema: this.schemaNow(), layersOf: (n) => this.cardLayerList(n).map((s) => plain(s.title)),
         placesIn: (path) => [...(this.fileHunks ?? new Map())].filter(([p]) => p === path || p.endsWith(`/${path}`) || path.endsWith(`/${p}`)).flatMap(([, h]) => h).length }),
-      blast: () => securityMd({ ...base, ai, findings, statusOf, runs: this.find.runs, eff: ai?.arch ? this.effZones(ai.arch) : null, extra: this.secExtra(crossingsOf({ arch: ai?.arch ?? null, access: ai?.access ?? [], threats: ai?.threats ?? [], gates: ai?.gates ?? [], bypasses: ai?.bypasses ?? [], findings: this.openFindings() })) }),
+      blast: () => securityMd({ ...base, ai, findings, statusOf, stageOf: (f) => this.fstage(f), runs: this.find.runs, eff: ai?.arch ? this.effZones(ai.arch) : null, extra: this.secExtra(crossingsOf({ arch: ai?.arch ?? null, access: ai?.access ?? [], threats: ai?.threats ?? [], gates: ai?.gates ?? [], bypasses: ai?.bypasses ?? [], findings: this.openFindings() })) }),
       res: () => resilienceMd({ ...base, res: this.resNow(), arch: ai?.arch ?? null, names: new Map((ai?.arch?.nodes ?? []).map((n) => [n.id, n.label ?? n.id])), findings, statusOf, probes: this.resNow() ? this.probesNow() : null,
         cost: this.resNow()?.cost ?? this.find.runs?.resilience?.cost ?? null }),
       overview: () => overviewMd({ ...base, ai, findings, statusOf, checks: this.checksNow(), related: this.ctx, verdict: this.prSel ? this.verdictNow() : null, action: verdictAction(rows), rows,

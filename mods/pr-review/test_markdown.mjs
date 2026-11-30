@@ -78,6 +78,12 @@ const all = [f("m1", "medium", { breaks: { node: "c" } }), sec, f("l1", "low"), 
   assert.match(list, /### 2\. T m1\n\n- \*\*Severity:\*\* medium[^\n]*\n- \*\*Where:\*\* `a\.py:3`\n- \*\*State:\*\* Fix sent/);
   assert.match(list, /#### Effect\n\nAnyone calls it\./, "a finding's parts sit one level below its heading");
   assert.ok(findingsMd([], base).startsWith(`${first}\n\n# 0 unresolved findings\n`));
+  // A fix the PR carries is not unresolved and not dropped: the count line names it and it has a heading of its own.
+  const withPr = [...all, f("p1", "high")], stageOf = (x) => (x.id === "p1" ? "in_pr" : null), prList = findingsMd(withPr, { ...base, statusOf, stageOf, asks });
+  assert.ok(prList.startsWith(`${first}\n\n# 3 unresolved findings: 1 high, 1 medium, 1 low\n\n`), "the in-PR fix is not in the unresolved count");
+  assert.match(prList, /\n3 unresolved: 1 high, 1 medium, 1 low · 1 fix in progress · 1 in the PR to verify · 1 won't fix\n/, "the count line names it");
+  assert.match(prList, /## In the PR, not verified yet \(1\)\n\n- \*\*high\*\*: T p1 \(`a\.py:3`\)/, "it is listed, not dropped");
+  assert.match(prList, /## Fixed or dismissed \(1\)\n\n- \*\*high\*\*: T d1/, "and it is not counted as settled");
   console.log("ok findings");
 }
 
@@ -180,6 +186,12 @@ const all = [f("m1", "medium", { breaks: { node: "c" } }), sec, f("l1", "low"), 
   assert.match(zoned, /## Boundary picture\n\n[^\n]*\n\n```mermaid\nflowchart LR\n  subgraph group0\["Outside \(public\)"\]\n    n0\["anyone on the internet"\]\n  end\n  subgraph group1\["App \(authenticated\)"\]\n    h\["handler[^"\n]*"\]\n  end\n  n0 -->\|"1\. ‖ token · Authorization header"\| h\n```\n/);
   assert.match(zoned, /### 1\. T s1\n\n[^]*?- \*\*Reachable from:\*\* anyone on the internet through Api \(crossing 1, anyone on the internet → App\)\.\n- \*\*Way:\*\* [^\n]* Holds only if: TOKEN is set\.\n\nCode: see `a\.py:1-4` above\.\n/);
   assert.match(securityMd({ ...base, findings: [] }), /0 unresolved security findings\.\n\n## Trust boundary crossings \(0\)\n\n[^]*## Findings \(0\)\n\nNo unresolved security finding\.\n\n## What each run checked\n\n[^\n]*\n\nNo analysis of this diff yet\.\n\nNo reviewer has looked at security\.\n$/);
+  // A security fix the PR carries is not unresolved and not dropped: the intro names it and it has a heading.
+  const inPrSec = f("p9", "medium", { security: true, category: "security" }), stageOf = (x) => (x.id === "p9" ? "in_pr" : null);
+  const onlyPr = securityMd({ ...base, findings: [inPrSec], statusOf: () => "open", stageOf });
+  assert.match(onlyPr, /^[^]*\n\n0 unresolved security findings\. 1 security fix is in the PR to verify\.\n/);
+  assert.match(onlyPr, /## Findings \(0\)\n\nNo unresolved security finding\.\n\n## In the PR, not verified yet \(1\)\n\n- \*\*medium\*\* security: T p9 \(`a\.py:3`\)/);
+  assert.match(securityMd({ ...base, findings: [sec, inPrSec], statusOf: () => "open", stageOf }), /1 unresolved security finding: 1 high\. 1 security fix is in the PR to verify\./, "unresolved and in the PR stay apart");
   console.log("ok security");
 }
 

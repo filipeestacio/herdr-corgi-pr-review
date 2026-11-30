@@ -196,6 +196,9 @@ assert.deepEqual(core(riskSignal({ analysis: {} })), { top: null, open: 0, secur
 // The progress of a review in progress says "layers", like the review's tab, and leaves out what is zero.
 assert.equal(progressText({ steps: 6, stepsChecked: 0, files: 9, filesViewed: 2, comments: 1, replies: 0, fixedThreads: 0, findingsOpen: 11 }), "0/6 layers · 2/9 files · 1 comment · 11 unresolved findings");
 assert.equal(progressText({ steps: 1, stepsChecked: 1, comments: 2, replies: 1, fixedThreads: 3, findingsOpen: 1 }), "1/1 layers · 2 comments · 1 reply · 3 fixed · 1 unresolved finding");
+// A fix the PR carries is not unresolved: the review's line says both, so the count never hides what waits on a check.
+assert.equal(progressText({ steps: 6, stepsChecked: 6, findingsOpen: 0, findingsInPr: 2 }), "6/6 layers · 0 unresolved findings · 2 in the PR to verify");
+assert.equal(progressText({ findingsOpen: 1, findingsInPr: 1 }), "1 unresolved finding · 1 in the PR to verify");
 assert.equal(progressText(), "");
 { // per file of a chosen PR: the highest open severity and whether one is about security; a settled finding counts no more
   const { fileRisk } = await import("./views.js");
@@ -259,6 +262,8 @@ assert.equal(pendingText([{ file: "a.py" }, { file: "a.py" }, { file: "b.py" }])
   assert.deepEqual(mergeFirst(bm.slice(2), 5).map((r) => bm.slice(2).indexOf(r)), [0, 3, 4, 7, 8]);
   assert.deepEqual(mergeFirst(bm.slice(0, 3), 5).length, 3);
   assert.deepEqual(mergeGroups(bm.slice(7)).map((g) => g.text), ["1 finding on 1 criterion and 1 criterion without a finding", "1 check", "2 high", "1 fix to verify"]);
+  assert.deepEqual(mergeGroups([{ kind: "in_pr" }, { kind: "in_pr" }]).map((g) => [g.key, g.n, g.text]), [["in_pr", 2, "2 fixes in the PR"]], "a fix the PR carries is a group of its own, never a check");
+  assert.deepEqual(mergeFirst([{ kind: "security" }, { kind: "in_pr" }, { kind: "rule" }, { kind: "in_pr" }], 3).map((r) => r.kind), ["security", "in_pr", "rule"], "it takes its slot in the first five like every other group");
   assert.deepEqual(mergeGroups([bm[8], { kind: "ask", ask: A("a4"), asks: [A("a4")] }]).map((g) => [g.n, g.text]), [[2, "2 criteria without a finding"]]);
   // Acceptance, engineer 2: the later findings of a row's cause count at that row, not under "Other findings".
   {
