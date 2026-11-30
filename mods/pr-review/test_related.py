@@ -78,6 +78,44 @@ assert (mergeable, state) == ("MERGEABLE", "mergeable"), (mergeable, state)
 assert calls[0][:3] == ["glab", "api", "projects/g%2Fsub%2Fp/merge_requests/7/pipelines?per_page=10"], calls[0]
 print("merge request context ok")
 
+# A project's other open MRs: the list, each one's files from its changes endpoint, the 30-day filter, and the
+# overflow path where one changes call fails (that MR has no files, the others keep theirs).
+import datetime as dt  # noqa: E402
+now = dt.datetime.now(dt.timezone.utc)
+old = (now - dt.timedelta(days=40)).isoformat().replace("+00:00", "Z")
+fresh = (now - dt.timedelta(days=2)).isoformat().replace("+00:00", "Z")
+mrs = [
+    {"iid": 7, "title": "ours", "web_url": "https://gitlab.com/g/sub/p/-/merge_requests/7", "source_branch": "feat/a", "target_branch": "main", "updated_at": fresh},
+    {"iid": 8, "title": "theirs", "web_url": "https://gitlab.com/g/sub/p/-/merge_requests/8", "source_branch": "feat/b", "target_branch": "main", "updated_at": fresh},
+    {"iid": 9, "title": "stale", "web_url": "https://gitlab.com/g/sub/p/-/merge_requests/9", "source_branch": "feat/c", "target_branch": "main", "updated_at": old},
+]
+seen = []
+
+
+def fake_mrs(cmd, cwd=None, timeout=120):
+    seen.append((cmd, timeout))
+    if "merge_requests?" in cmd[-1]:
+        return json.dumps(mrs)
+    if cmd[-1].endswith("/merge_requests/8/changes"):
+        return None  # a failed call leaves that MR without files
+    if cmd[-1].endswith("/merge_requests/7/changes"):
+        return json.dumps({"changes": [{"new_path": "src/a.py", "old_path": "src/a.py"}, {"new_path": "src/b.py", "old_path": "src/b.py"}]})
+    return "{}"
+related.run = fake_mrs
+others = related.glab_others({"repo": "g/sub/p", "number": 1})
+assert others == [
+    {"number": 7, "title": "ours", "url": "https://gitlab.com/g/sub/p/-/merge_requests/7", "files": ["src/a.py", "src/b.py"], "branch": "feat/a", "base": "main", "fork": False},
+    {"number": 8, "title": "theirs", "url": "https://gitlab.com/g/sub/p/-/merge_requests/8", "files": [], "branch": "feat/b", "base": "main", "fork": False},
+], others
+list_call = [c for c in seen if "merge_requests?" in c[0][-1]]
+assert list_call[0][0] == ["glab", "api", "projects/g%2Fsub%2Fp/merge_requests?state=opened&per_page=30&order_by=updated_at"], list_call
+assert all(t == 20 for c, t in seen if c[-1].endswith("/changes")), "each changes call is bounded at 20 s"
+assert not any("/merge_requests/9/changes" in c[-1] for c, _ in seen), "an MR older than 30 days is not read"
+# A failed list call leaves the list empty, as a failed gh call does for GitHub.
+related.run = lambda cmd, cwd=None, timeout=120: None
+assert related.glab_others({"repo": "g/sub/p", "number": 1}) == []
+print("merge requests ok")
+
 # The base fetch: two runs on one clone fetch one at a time, and a ref another git process still held is retried.
 # Real files in a temp dir; only the fetch itself is stubbed.
 import os  # noqa: E402
