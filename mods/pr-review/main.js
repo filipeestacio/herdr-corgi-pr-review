@@ -143,6 +143,30 @@ const pill = (id, t, label, click, on = false, tip = "", alt = "") => div().id(i
 const wtKey = () => `${Boolean(shared("worktrees.api"))}|${viewKey()}`; // what the published list depends on besides the PRs
 const wtList = (prs) => ({ at: Date.now(), view: viewKey(), run: [["pr-review.want:{repo}#{number}", {}]], prs });
 
+// Herdr says one sentence for a frame that threw ("This view could not be re-rendered; showing the last version that
+// worked") and `herdr-app status` reports files and mods, never frames: the review keeps its own exceptions in
+// pr-data/render-errors.jsonl, one JSON line per distinct failure ({at, url, head, tab, page, step, error, stack}), so
+// the frame that broke names itself later. A log that cannot be written is not a second failure: every step is guarded,
+// the newest 50 lines are kept, and a failure that repeats the last line is not written again (a broken frame is drawn
+// on every change, and each one throws).
+const RENDER_LOG = "pr-data/render-errors.jsonl", RENDER_KEEP = 50;
+const parsedLine = (text) => { try { return JSON.parse(text); } catch { return null; } };
+// The same failure: the message and where the frame was drawing. Its stack is not compared (its last frame is the caller's
+// line: in Herdr one place calls every render, so a repeat of a failure is that line again), and the time is not either.
+const sameRenderError = (a, b) => Boolean(a) && a.error === b.error && a.url === b.url && a.head === b.head
+  && a.tab === b.tab && a.page === b.page && a.step === b.step;
+async function appendRenderError(line) {
+  try {
+    const file = `${appHome()}/${RENDER_LOG}`;
+    for (let attempt = 0; ; attempt++) {
+      const before = await readTextFile(file).catch(() => null), lines = (before ?? "").split("\n").filter(Boolean);
+      if (sameRenderError(parsedLine(lines.at(-1) ?? ""), line)) return; // the same failure once more: it is already said
+      const text = `${[...lines, JSON.stringify(line)].slice(-RENDER_KEEP).join("\n")}\n`;
+      try { await writeTextFile(file, text, before ?? null); return; } catch (e) { if (attempt) return; } // a copy wrote it meanwhile: once more
+    }
+  } catch { /* the log is not worth a failure of its own */ }
+}
+
 export default class PrReview extends View {
   init(_props, cx) {
     this.part = props()?.part ?? null;
@@ -1675,6 +1699,17 @@ export default class PrReview extends View {
   }
   stillListening(cx) { if (this.cmdAt && Date.now() - this.cmdAt > CMD_STALE) this.listen(cx, this.cmdRun, this.cmdRedraw); }
 
+  // A frame that throws is Herdr's banner and its last good frame, and nothing else says why: this is the why. The render
+  // is synchronous, so the line is written in a task; a field that is not there is null, and nothing here throws: the
+  // exception on its way to Herdr is the failure to report, not this.
+  recordRenderError(e, cx) {
+    try {
+      const line = { at: new Date().toISOString(), url: this.prSel?.url ?? null, head: this.worktree?.head ?? this.head ?? null,
+        tab: this.tab ?? null, page: this.page ?? null, step: Number.isInteger(this.cur) ? this.cur : null, error: String(e), stack: e?.stack ?? null };
+      cx.spawn(() => appendRenderError(line));
+    } catch { /* nothing to record it with: Herdr's banner is unchanged */ }
+  }
+
   render(cx) {
     this.stillListening(cx);
     if (this.announces && !shared("goto.handlers.review") && !this.announceQueued) {
@@ -1746,8 +1781,10 @@ export default class PrReview extends View {
       // drawing: still set from the frame before when Herdr stopped that one before its end (not even a finally runs then).
       this.frameCut(Boolean(this.drawing));
       this.drawing = true;
+      // An exception is not a stopped frame: it is kept (recordRenderError: its own line, since Herdr's banner says
+      // nothing more) and thrown on, so Herdr still shows that banner and the last frame that worked.
       let el;
-      try { el = this.renderReview(cx); } finally { this.drawing = false; } // an exception is not a stopped frame
+      try { el = this.renderReview(cx); } catch (e) { this.recordRenderError(e, cx); throw e; } finally { this.drawing = false; }
       layoutPump(cx); // the pictures laid out in this frame: the search for their better layout after it (stack.js), a timer only when one was
       return el;
     }
