@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""PRs created from Claude Code sessions (`gh pr create` or an MCP create_pull_request call whose
-result holds the pull URL), with their GitHub state. A subagent's PR belongs to its parent session.
+"""PRs and merge requests created from Claude Code sessions (`gh pr create`, `glab mr create`, or an MCP
+create_pull_request call whose result holds the pull URL), with their state: `gh pr view` on GitHub, `mrs.py view` on
+GitLab. A merge request's URL comes from the command's output, else from the branch's open MR (`mrs.py branches`). A
+subagent's PR belongs to its parent session.
 
 Writes pr-data/prs.json (in the Herdr app home) for the pr-review panel. argv[1] (optional): JSON {dirs: [{id, dir}]
 (the Claude config folders to scan, one per context; default: the default context's ~/.claude), rules (the contexts'
@@ -9,7 +11,7 @@ file {session id: {title}} with better session titles)}. Each PR's `context` fol
 transcript is in; `sessionContext` is the context whose config folder holds the session, which `claude --resume`
 needs. Also prunes pr-data/cache (prune_cache; `prs.py --prune` does only that).
 Exit 0: complete. Exit 2: written, but some PR states could not be read (report["errors"]). Exit 3: written, but none
-of the states asked for could be read (no network, gh not signed in): the panel then waits longer before the next scan.
+of the states asked for could be read (no network, the host's CLI not signed in): the panel then waits longer before the next scan.
 """
 import concurrent.futures
 import datetime as dt
@@ -22,11 +24,16 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True  # a .pyc written into the mod's folder reloads the mod: the view waiting for this run is gone
+import host  # the mod's own host.py, for a remote's repository path
+
 HOME = pathlib.Path.home()
 APP = pathlib.Path(os.environ.get("HERDR_APP_HOME") or HOME / ".config/herdr-app")
 DATA = APP / "pr-data"
+MODS = pathlib.Path(__file__).resolve().parent  # mrs.py sits next to this file
 URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
-CREATE = re.compile(r"""(?<!['"])gh pr create""")  # run, not quoted (a grep or a script that searches for it)
+MR_URL = re.compile(r"https://([\w.-]+)/(.+?)/-/merge_requests/(\d+)")  # any GitLab instance, nested groups
+CREATE = re.compile(r"""(?<!['"])(gh pr create|glab mr create)""")  # run, not quoted (a grep or a script that searches for it)
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CLOSED_RECHECK = 7 * 86400  # merged/closed PRs barely change
 CACHE = DATA / "cache"
@@ -131,11 +138,43 @@ def first_prompt(entry):
     return None
 
 
+def git_line(cwd, *args):
+    """One line git prints in `cwd`, or None when it fails (a local lookup, never a fetch)."""
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def mr_from_branch(command, cwd):
+    """The open MR a `glab mr create` made, looked up by its source branch (mrs.py branches), when the output held no
+    link: [(url, repo, iid)]. The branch is the one the command names, else the one checked out in `cwd`; an empty list
+    when the repo, the branch or the call cannot be read."""
+    m = re.search(r"--source-branch(?:=|\s+)(['\"]?)([^\s'\"]+)\1", command or "") or re.search(r"(?:^|\s)-s(?:=|\s+)(['\"]?)([^\s'\"]+)\1", command or "")
+    branch, repo = (m[2] if m else None), None
+    if cwd:
+        remote = git_line(cwd, "remote", "get-url", "origin")
+        info = host.parse_remote(remote) if remote else None
+        repo = info["repo"] if info else None
+        if not branch:
+            branch = git_line(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+    if not (repo and branch) or branch == "HEAD":
+        return []
+    try:
+        r = subprocess.run([sys.executable, str(MODS / "mrs.py"), "branches", repo, branch], capture_output=True, text=True, timeout=120)
+        got = json.loads(r.stdout) if r.returncode == 0 else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    return [(m["url"], repo, int(m["number"])) for m in got if isinstance(m, dict) and m.get("url") and m.get("number")] if isinstance(got, list) else []
+
+
 def created(lines):
-    """PRs one transcript created, with the time and folder of the creating call's result."""
-    calls, out = set(), []
+    """PRs and merge requests one transcript created, with the time and folder of the creating call's result."""
+    calls, out = {}, []
     for line in lines:
-        if "gh pr create" not in line and "create_pull_request" not in line and "/pull/" not in line:
+        if not any(x in line for x in ("gh pr create", "glab mr create", "create_pull_request", "/pull/", "/-/merge_requests/")) \
+                and not any(cid in line for cid in calls):
             continue
         try:
             e = json.loads(line)
@@ -147,13 +186,22 @@ def created(lines):
                 continue
             if c.get("type") == "tool_use":
                 name, args = c.get("name", ""), c.get("input") or {}
-                if (name == "Bash" and CREATE.search(str(args.get("command")))) or name.endswith("create_pull_request"):
-                    calls.add(c.get("id"))
+                command = str(args.get("command") or "")
+                hit = CREATE.search(command) if name == "Bash" else None
+                if hit:
+                    calls[c.get("id")] = {"tool": "glab" if hit[1].startswith("glab") else "gh", "command": command}
+                elif name.endswith("create_pull_request"):
+                    calls[c.get("id")] = {"tool": "mcp", "command": ""}
             elif c.get("type") == "tool_result" and c.get("tool_use_id") in calls:
-                # Every pull URL: one call can create several (a loop, a shell function, chained creates).
-                for repo, n in dict.fromkeys(URL.findall(json.dumps(c.get("content"), ensure_ascii=False))):
-                    out.append({"url": f"https://github.com/{repo}/pull/{n}", "repo": repo, "number": int(n),
-                                "at": e.get("timestamp"), "cwd": e.get("cwd")})
+                call, text = calls[c["tool_use_id"]], json.dumps(c.get("content"), ensure_ascii=False)
+                if call["tool"] == "glab":
+                    found = [(f"https://{h}/{r}/-/merge_requests/{n}", r, int(n)) for h, r, n in dict.fromkeys(MR_URL.findall(text))]
+                    if not found:  # glab answered without the link: the branch's open MR
+                        found = mr_from_branch(call["command"], e.get("cwd"))
+                else:  # Every pull URL: one call can create several (a loop, a shell function, chained creates).
+                    found = [(f"https://github.com/{r}/pull/{n}", r, int(n)) for r, n in dict.fromkeys(URL.findall(text))]
+                for url, repo, n in dict.fromkeys(found):
+                    out.append({"url": url, "repo": repo, "number": n, "at": e.get("timestamp"), "cwd": e.get("cwd")})
     return out
 
 
@@ -199,6 +247,25 @@ def gh_state(url):
     return json.loads(r.stdout)
 
 
+def mr_state(url):
+    """One merge request as a PR object, from mrs.py view: the fields gh pr view gives for a pull request."""
+    r = subprocess.run([sys.executable, str(MODS / "mrs.py"), "view", url], capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "").strip()[:200] or f"mrs.py view: exit {r.returncode}")
+    return json.loads(r.stdout)
+
+
+def state_of(url):
+    """A PR's state from its own host: gh pr view on GitHub, mrs.py view on GitLab."""
+    return mr_state(url) if "/-/merge_requests/" in str(url) else gh_state(url)
+
+
+def remote_of(p):
+    """The repository a PR or MR lives in, as a remote URL the contexts' rules match on."""
+    url = str(p.get("url") or "")
+    return url.split("/-/merge_requests/")[0] if "/-/merge_requests/" in url else f"https://github.com/{p['repo']}"
+
+
 def run(req=None):
     req = req or {}
     dirs = req.get("dirs") or [{"id": "default", "dir": str(HOME / ".claude")}]
@@ -207,7 +274,7 @@ def run(req=None):
     files, prs, mains, errors = {}, {}, {}, []
     for ctx, sid, path, main in transcripts(dirs):
         st = path.stat()
-        stamp = f"v3:{st.st_mtime_ns}:{st.st_size}"  # bump v when created() changes
+        stamp = f"v4:{st.st_mtime_ns}:{st.st_size}"  # bump v when created() changes
         hit = cache.get(str(path))
         if not hit or hit["stamp"] != stamp:
             with open(path, encoding="utf-8", errors="replace") as f:
@@ -223,7 +290,7 @@ def run(req=None):
                                  "agent": None if main else hit.get("agent") or "Subagent"}
     rules = req.get("rules") or []
     for p in prs.values():
-        p["context"] = context_for(p.get("cwd"), f"https://github.com/{p['repo']}", rules) or p["sessionContext"]
+        p["context"] = context_for(p.get("cwd"), remote_of(p), rules) or p["sessionContext"]
         entry = mains.get(p["session"])
         if entry and "title" not in entry[1]:
             entry[1]["title"] = title(entry[0])
@@ -231,9 +298,9 @@ def run(req=None):
     save("prs-cache.json", files)
 
     now = time.time()
-    due = [u for u in prs if u not in gh or gh[u]["state"] == "OPEN" or now - gh[u]["checked"] > CLOSED_RECHECK]
+    due = [u for u in prs if u not in gh or str(gh[u].get("state", "")).upper() == "OPEN" or now - gh[u]["checked"] > CLOSED_RECHECK]
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        for url, fut in [(u, pool.submit(gh_state, u)) for u in due]:
+        for url, fut in [(u, pool.submit(state_of, u)) for u in due]:
             try:
                 gh[url] = {**fut.result(), "checked": now}
             except Exception as e:  # noqa: BLE001 - one unreadable PR must not hide the rest
@@ -251,13 +318,13 @@ def run(req=None):
     out.sort(key=lambda p: p["at"] or "", reverse=True)
     report = {"generated": dt.datetime.now().astimezone().isoformat(), "prs": out, "errors": errors, "asked": len(due)}
     save("prs.json", report)
-    old = [u for u, s in gh.items() if s.get("state") in ("MERGED", "CLOSED") and now - (time.mktime(time.strptime(s["updatedAt"][:19], "%Y-%m-%dT%H:%M:%S")) if s.get("updatedAt") else now) > CLOSED_KEEP]
+    old = [u for u, s in gh.items() if str(s.get("state", "")).upper() in ("MERGED", "CLOSED") and now - (time.mktime(time.strptime(s["updatedAt"][:19], "%Y-%m-%dT%H:%M:%S")) if s.get("updatedAt") else now) > CLOSED_KEEP]
     prune_cache(old)
     return report
 
 
 def exit_code(errors, asked):
-    """0 complete, 2 some states unread, 3 every state asked for unread (GitHub could not be reached at all)."""
+    """0 complete, 2 some states unread, 3 every state asked for unread (the host could not be reached at all)."""
     return 3 if asked and errors >= asked else 2 if errors else 0
 
 
