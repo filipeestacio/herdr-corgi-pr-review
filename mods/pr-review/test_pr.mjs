@@ -1659,6 +1659,20 @@ console.log("ok");
   assert.equal(tabTerminal(tabs, { space: "s1", name: "bookshelf ask" })?.address, "t4", "the name is part of the where label");
   assert.equal(tabTerminal(tabs, { space: "s3", name: "bookshelf fix PR #7" }), null, "no tab of that name in that space");
   assert.equal(tabTerminal([{ address: "t5", where: "bookshelf fix PR #7" }], { space: "s1", name: "bookshelf fix PR #7" })?.address, "t5", "a list entry without labels still matches by its where");
+  // A name that leaves the repository out ("fix PR #7") names another repository's tab of the same number too. The
+  // record's prUrl names the repository and the number, so the tab must say both: the repository segment as a word and
+  // "#7" not as the start of "#70". Without a tab that does, the record waits rather than sending its text to a guess.
+  const mix = [{ address: "m1", where: "bookshelf fix PR #7", labels: { "herdr.space": "s1" } }, { address: "m2", where: "storage fix PR #7", labels: { "herdr.space": "s1" } }];
+  assert.equal(tabTerminal(mix, { space: "s1", name: "fix PR #7", prUrl: "https://github.com/o/bookshelf/pull/7" })?.address, "m1", "the same name in two repositories: the tab that says this repository, not the newest");
+  assert.equal(tabTerminal(mix, { space: "s1", name: "fix PR #7", prUrl: "https://gitlab.com/g/sub/storage/-/merge_requests/7" })?.address, "m2", "and the other way round, a merge request's link too");
+  assert.equal(tabTerminal(mix, { space: "s1", name: "fix PR #7" })?.address, "m2", "no prUrl: the newest of that name, as before");
+  assert.equal(tabTerminal(mix, { space: "s1", name: "fix PR #7", prUrl: "https://github.com/o/other/pull/7" }), null, "no tab says that repository: the record waits, nothing is guessed");
+  assert.equal(tabTerminal([{ address: "n1", where: "bookshelf fix PR #70", labels: { "herdr.space": "s1" } }, { address: "n2", where: "mybookshelf fix PR #7", labels: { "herdr.space": "s1" } }],
+    { space: "s1", name: "fix PR #7", prUrl: "https://github.com/o/bookshelf/pull/7" }), null, "#70 is not #7, and mybookshelf is not bookshelf");
+  // The same name and number in another space is another tab; and a record that names one tab still sends to it.
+  const spaces = [{ address: "p1", where: "bookshelf fix PR #7", labels: { "herdr.space": "s2" } }, { address: "p2", where: "bookshelf fix PR #7", labels: { "herdr.space": "s1" } }];
+  assert.equal(tabTerminal(spaces, { space: "s1", name: "bookshelf fix PR #7", prUrl: "https://github.com/o/bookshelf/pull/7" })?.address, "p2", "the same name and number in another space: the record's own space wins");
+  assert.equal(tabTerminal([spaces[1]], { space: "s1", name: "bookshelf fix PR #7", prUrl: "https://github.com/o/bookshelf/pull/7" })?.address, "p2", "one tab of that name: it gets the text");
   console.log("ok how a new agent tab gets the text: an argument for Claude Code, a send for a harness");
 }
 

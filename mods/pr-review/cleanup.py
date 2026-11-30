@@ -7,10 +7,11 @@ python3 cleanup.py apply [--max-age <days>] [--repo <repo>]
 Reads <app home>/pr-data/clones.json, where the panel records each clone it made:
 {"<repo>": {"path": "/abs/clone", "at": 1795000000, "used": 1795600000}}, epoch seconds. Only a path
 recorded there can go, and only when all of this holds: it is a folder and not a link; no checkout has used
-it for more than --max-age days (default 30); git reports no local change; no review worktree is left for it
-at <worktrees>/<folder>/pr-review or pr-review-<number> (nor inside an earlier version's <clone>/.worktrees/review); its host
-reports no open pull request (GitHub through gh, GitLab through glab, one call); it lies outside the app home
-and is not one of the clone roots. A host that cannot be asked, or that answers with an error, keeps the clone.
+it for more than --max-age days (default 30); git reports no local change; no review worktree of that
+repository at <worktrees>/<folder>/pr-review or pr-review-<number> was used within those days (nor is an earlier
+version's <clone>/.worktrees/review still there); its host reports no open pull request (GitHub through gh, GitLab
+through glab, one call); it lies outside the app home and is not one of the clone roots. A host that cannot be
+asked, or that answers with an error, keeps the clone. An old review worktree does not keep its clone.
 
 Options: --max-age <days>; --repo <owner/repo> narrows to that repository; --root <dir> (repeatable, the clone
 roots as worktree.py takes them, default ~/code); --worktrees <dir> (Herdr's folder for worktrees,
@@ -131,6 +132,14 @@ def within(path, folder):
     return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
+def tree_used(tree):
+    """When a review checkout was last used: its folder's mtime, as worktree.py prunes them; None when it cannot be read."""
+    try:
+        return tree.stat().st_mtime
+    except OSError:
+        return None
+
+
 def evaluate(repo, entry, now, max_age, worktrees, roots, recorded):
     """One registry entry as the person sees it: size and age, and `why` when it must stay."""
     path = pathlib.Path(entry["path"]).expanduser()
@@ -178,11 +187,16 @@ def evaluate(repo, entry, now, max_age, worktrees, roots, recorded):
         return keep("The clone has no origin, so its host cannot be told.")
     if not re.search(rf"[/:]{re.escape(repo)}(?:\.git)?/?$", remote, re.I):
         return keep(f"The clone's origin is not {repo}.")
-    # One tree per PR (pr-review-<number>) and, from earlier versions, one shared pr-review: any of them keeps the clone.
-    trees = sorted(p for p in (worktrees / path.name).glob(f"{NAME}*")) if (worktrees / path.name).is_dir() else []
-    if trees:
-        more = f" and {len(trees) - 1} more" if len(trees) > 1 else ""
-        return keep(f"A review checkout is still there: {trees[0]}{more}.")
+    # One tree per PR (pr-review-<number>) and, from earlier versions, one shared pr-review: a tree of this repository
+    # that was used within the age keeps the clone, an older one does not. A repository keeps up to three trees, so a
+    # tree that is merely there must not keep its clone for ever (worktree.py prunes the trees on their own age).
+    trees = sorted(p for p in (worktrees / path.name).glob(f"{NAME}*") if p.is_dir()) if (worktrees / path.name).is_dir() else []
+    fresh = [(tree, at) for tree, at in ((p, tree_used(p)) for p in trees) if at is None or now - at <= max_age * 86400]
+    if fresh:
+        newest, at = max(fresh, key=lambda x: x[1] if x[1] is not None else now)
+        when = "at a time that cannot be read" if at is None else f"{round(max(now - at, 0) / 86400, 1):g} days ago"
+        more = f" and {len(fresh) - 1} more" if len(fresh) > 1 else ""
+        return keep(f"A review checkout was used {when}: {newest}{more}.")
     older = path / ".worktrees" / "review"
     if (older / ".git").exists():
         return keep(f"An earlier review checkout is still inside the clone: {older}.")

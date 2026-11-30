@@ -7283,14 +7283,14 @@ export const ReviewMode = {
     const rows = this.mergeRows();
     return { finding: () => findingMd(one, { ...base, status: statusOf(one), asks, stepsOf: (f) => findingSteps(f, this.find.status[f.id], { report: this.find.reports[f.id], facts: this.fixFacts(f), stage: this.fstage(f) }) }),
       findings: () => findingsMd(findings, { ...base, statusOf, stageOf: (f) => this.fstage(f), asks, notes: this.openSugs(), sources: this.findingSources().map((x) => x.text) }),
-      layer: () => layerMd(layer, { ...base, n: this.cur + 1, files: this.filesOf(layer), findings: this.layerFindings(layer), statusOf, open: this.openFindings(), deps: this.stepDeps(layer).map(([d]) => plain(d.title)),
+      layer: () => layerMd(layer, { ...base, n: this.cur + 1, files: this.filesOf(layer), findings: this.layerFindings(layer), statusOf, stageOf: (f) => this.fstage(f), open: this.openFindings(), deps: this.stepDeps(layer).map(([d]) => plain(d.title)),
         access: layerAccess(ai?.access, this.filesOf(layer))?.text ?? null, hunks: this.present(layer).map((id) => this.byId.get(id)).filter(Boolean).map((h) => ({ path: h.path, rows: h.rows })) }),
-      arch: () => architectureMd({ ...base, ai, findings, statusOf, impact: this.impactNow(), infra: this.exMode ? null : this.infra, schema: this.schemaNow(), layersOf: (n) => this.cardLayerList(n).map((s) => plain(s.title)),
+      arch: () => architectureMd({ ...base, ai, findings, statusOf, stageOf: (f) => this.fstage(f), impact: this.impactNow(), infra: this.exMode ? null : this.infra, schema: this.schemaNow(), layersOf: (n) => this.cardLayerList(n).map((s) => plain(s.title)),
         placesIn: (path) => [...(this.fileHunks ?? new Map())].filter(([p]) => p === path || p.endsWith(`/${path}`) || path.endsWith(`/${p}`)).flatMap(([, h]) => h).length }),
       blast: () => securityMd({ ...base, ai, findings, statusOf, stageOf: (f) => this.fstage(f), runs: this.find.runs, eff: ai?.arch ? this.effZones(ai.arch) : null, extra: this.secExtra(crossingsOf({ arch: ai?.arch ?? null, access: ai?.access ?? [], threats: ai?.threats ?? [], gates: ai?.gates ?? [], bypasses: ai?.bypasses ?? [], findings: this.openFindings() })) }),
       res: () => resilienceMd({ ...base, res: this.resNow(), arch: ai?.arch ?? null, names: new Map((ai?.arch?.nodes ?? []).map((n) => [n.id, n.label ?? n.id])), findings, statusOf, probes: this.resNow() ? this.probesNow() : null,
         cost: this.resNow()?.cost ?? this.find.runs?.resilience?.cost ?? null }),
-      overview: () => overviewMd({ ...base, ai, findings, statusOf, checks: this.checksNow(), related: this.ctx, verdict: this.prSel ? this.verdictNow() : null, action: verdictAction(rows), rows,
+      overview: () => overviewMd({ ...base, ai, findings, statusOf, stageOf: (f) => this.fstage(f), checks: this.checksNow(), related: this.ctx, verdict: this.prSel ? this.verdictNow() : null, action: verdictAction(rows), rows,
         nc: notChecked({ ai, runs: this.find.runs, open: this.openFindings() }), resLine: this.resLine(), cost: this.costNow() || null, funnel: funnel(findings, statusOf),
         size: (this.patch ?? []).length ? `${this.patch.length} ${this.patch.length === 1 ? "file" : "files"} +${this.patch.reduce((n, f) => n + (f.add ?? 0), 0)} −${this.patch.reduce((n, f) => n + (f.del ?? 0), 0)}` : null,
         flow: (ai?.visuals ?? []).find((v) => v.kind === "flow" && this.openFindings().some((f) => f.breaks?.node || f.breaks?.from)) ?? null }) }[m.kind]();

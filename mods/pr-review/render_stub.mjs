@@ -22,6 +22,7 @@ S.el = () => {
         if ((k === "id" || k === "on_click") && id !== null && click) S.clicks.set(id, click);
         if (k === "when") return a[0] ? a[1](p) : p;
         if (k === "map") return a[0](p);
+        if (k === "tooltip" && S.tips && id !== null) S.tips.set(id, a[0]); // … and S.tips = new Map() for the hover texts
         if (k === "id") S.ids?.add(String(a[0])); // a test that asks what was drawn sets S.ids = new Set()
         if (k === "drag_paths") S.drags?.push(...a[0]); // … and S.drags = [] for the paths that can be dragged
         if (k === "child" && typeof a[0] === "string") S.texts?.add(a[0]); // … and S.texts = new Set() for the texts drawn
