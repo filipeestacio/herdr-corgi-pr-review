@@ -266,23 +266,36 @@ assert.deepEqual(landedByFile("a1b2c3d\n\ndocs/old => new.md\n", "docs/old => ne
 assert.deepEqual(landedByFile("a1b2c3d\n\ndocs/old => new.md\n", "docs/new.md"), [], "and matches nothing else");
 assert.deepEqual(landedByFile("", "src/one.ts"), [], "an empty log");
 assert.deepEqual(landedByFile("a1b2c3d\n\nsrc/other.ts\n", "src/one.ts"), [], "a file no commit touched");
-// Whether a fix's agent is still working: its terminal is alive, or its job is younger than ten minutes. A job record
-// stays "running" long after its agent ended, so the record alone does not say.
+// Whether a fix's agent is still working: its terminal's own status decides, with a short grace for idle, and a
+// terminal that reports no status (a plain shell, a harness that reports none) keeps the age rule. A job record stays
+// "running" long after its agent ended, so the record alone does not say.
 const clock = 1700000000000, agoMs = (ms) => clock - ms;
-assert.equal(fixStillWorking({ job: { state: "running", terminal: "t1", at: agoMs(3600000) }, terminalLive: true, now: clock }), true, "a live terminal: working, however old the job");
-assert.equal(fixStillWorking({ job: { state: "running", terminal: "t1", at: agoMs(3600000) }, terminalLive: false, now: clock }), false, "its terminal is gone and the job is old: not working");
-assert.equal(fixStillWorking({ job: { state: "running", at: agoMs(60000) }, now: clock }), true, "no terminal, younger than ten minutes: still working");
-assert.equal(fixStillWorking({ job: { state: "running", at: agoMs(600000) }, terminalLive: true, now: clock }), false, "no terminal, ten minutes old: not working, live or not");
-assert.equal(fixStillWorking({ job: { state: "applied", terminal: "t1", at: agoMs(1000) }, terminalLive: true, now: clock }), false, "a job that is not running: never working");
-assert.equal(fixStillWorking({ job: { state: "running" }, terminalLive: true, now: clock }), false, "no `at` and no terminal: nothing says it is working");
-assert.equal(fixStillWorking({ job: null, terminalLive: true, now: clock }), false, "no job at all");
+const fixJob = (extra = {}) => ({ state: "running", terminal: "t1", at: agoMs(3600000), ...extra });
+const term = (state, shape = "report") => ({ address: "t1", state: "live", ...(state ? { status: shape === "word" ? state : { app: "opencode", state } } : {}) });
+assert.equal(fixStillWorking({ job: fixJob(), terminal: term("working"), now: clock }), true, "a working agent");
+assert.equal(fixStillWorking({ job: fixJob(), terminal: term("blocked"), now: clock }), true, "blocked is the agent waiting for the person: its turn is not finished");
+assert.equal(fixStillWorking({ job: fixJob(), terminal: term("working", "word"), now: clock }), true, "terminals() gives the status as a plain word");
+assert.equal(fixStillWorking({ job: fixJob(), terminal: term("idle"), idleSince: clock - 119000, now: clock }), true, "idle inside the grace: still working");
+assert.equal(fixStillWorking({ job: fixJob(), terminal: term("idle"), idleSince: clock - 121000, now: clock }), false, "idle past the grace: not working, however old the job");
+assert.equal(fixStillWorking({ job: fixJob(), terminal: term("idle"), now: clock }), false, "idle with no time seen: outside the grace");
+assert.equal(fixStillWorking({ job: fixJob({ at: agoMs(60000) }), terminal: term(null), now: clock }), true, "no status, a young job: the age rule still holds");
+assert.equal(fixStillWorking({ job: fixJob({ at: agoMs(600000) }), terminal: term(null), now: clock }), false, "no status, ten minutes old: not working");
+assert.equal(fixStillWorking({ job: fixJob({ at: agoMs(60000) }), terminal: { address: "t1", state: "live" }, now: clock }), true, "a plain shell reports nothing: a young job may still report a commit");
+assert.equal(fixStillWorking({ job: fixJob(), terminal: term("done"), now: clock }), false, "a done agent finished while nobody looked: not working");
+assert.equal(fixStillWorking({ job: fixJob(), terminal: null, now: clock }), false, "its terminal is gone and the job is old: not working");
+assert.equal(fixStillWorking({ job: { ...fixJob(), state: "applied" }, terminal: term("working"), now: clock }), false, "a job that is not running: never working");
+assert.equal(fixStillWorking({ job: { state: "running" }, terminal: term("working"), now: clock }), true, "a live working terminal says so even without `at`");
+assert.equal(fixStillWorking({ job: { state: "running" }, now: clock }), false, "no terminal and no age: nothing says it is working");
+assert.equal(fixStillWorking({ job: null, terminal: term("working"), now: clock }), false, "no job at all");
 // What a fix that ended says about itself, for its row's badge and tooltip: where it was sent and how long ago. Every
 // other case answers null, from the same decision fixStage makes, so the row and its words cannot disagree.
 const ended = (extra = {}) => ({ id: "j9", state: "running", target: "main", at: clock - 7200000, ...extra });
 assert.equal(fixEndedLine({ job: ended(), now: clock }), "A fix was sent to a main agent 2 h ago; it ended without reporting a commit and nothing landed.");
 assert.equal(fixEndedLine({ job: ended({ target: "sub" }), now: clock }), "A fix was sent to a sub-agent 2 h ago; it ended without reporting a commit and nothing landed.");
 assert.equal(fixEndedLine({ job: ended({ at: clock - 60000 }), now: clock }), null, "a young job may still report a commit");
-assert.equal(fixEndedLine({ job: ended({ terminal: "t1" }), terminalLive: true, now: clock }), null, "a live terminal keeps it working");
+assert.equal(fixEndedLine({ job: ended(), terminal: term("working"), now: clock }), null, "a working terminal keeps it working");
+assert.equal(fixEndedLine({ job: ended(), terminal: term("idle"), idleSince: clock - 119000, now: clock }), null, "an idle agent inside the grace may still report");
+assert.equal(fixEndedLine({ job: ended(), terminal: term("idle"), idleSince: clock - 121000, now: clock }), "A fix was sent to a main agent 2 h ago; it ended without reporting a commit and nothing landed.", "and past the grace it ended");
 assert.equal(fixEndedLine({ job: ended({ commit: "c1" }), now: clock }), null, "a reported commit is a fix to place");
 assert.equal(fixEndedLine({ job: ended(), verified: { result: "fixed", head: "h1" }, head: "h1", now: clock }), null, "a check that read this head answers");
 assert.equal(fixEndedLine({ job: null, now: clock }), null, "no job at all");
@@ -921,6 +934,14 @@ console.log("ok");
     S.terminals = [{ address: "t1", state: "live", status: "working" }];
     assert.equal(v.fixView(job).status, "working", "a live terminal's own status is the job's");
     assert.equal(v.fixView(job).commit, null, "and nothing was reported for it to place");
+    // An idle agent past the grace no longer works a fix in its own tab; inside the grace its own word stands.
+    S.terminals = [{ address: "t1", state: "live", status: { app: "opencode", state: "idle" } }];
+    v.idleSince = {};
+    const mainJob = { ...job, target: "main" };
+    assert.equal(v.fixView(mainJob).status, "idle", "idle inside the grace still reports idle, never working");
+    v.idleSince = { t1: Date.now() - 121000 };
+    assert.equal(v.fixView(mainJob).status, "ended", "idle past the grace reports ended");
+    assert.equal(v.fixView(job).status, "idle", "a session keeps its own word: the person may still use it");
   } finally { S.terminals = was; }
   console.log("ok a session fix's view");
 }

@@ -1305,10 +1305,10 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
   assert.equal(v.stageTip(touched), "The fix commit is in the PR (not verified)", "the exact path keeps its own tooltip");
   S.exec = null; v.worktree = null; v.landed = null;
 }
-// Whether a fix's agent is still working: a live terminal, else a job under ten minutes old (pr.js fixStillWorking). A
-// job record stays "running" long after its agent ended, so while it may still report a commit the row keeps the job's
-// word, "Fix in progress" and Go to fix, also when a commit touched its file meanwhile. Once the agent is gone the file
-// answers: In the PR with Verify, and a tooltip that says why.
+// Whether a fix's agent is still working: its terminal's status (a job under ten minutes old when the terminal reports
+// none), from pr.js fixStillWorking. A job record stays "running" long after its agent ended, so while it may still
+// report a commit the row keeps the job's word, "Fix in progress" and Go to fix, also when a commit touched its file
+// meanwhile. Once the agent is gone the file answers: In the PR with Verify, and a tooltip that says why.
 {
   const v = await open({ ...PR2, analysis: fx("analysis-s.json"), findings: fx("findings-s.json") });
   const f = v.findings().find((x) => x.file === "library/reminders.py");
@@ -1317,7 +1317,7 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
   v.worktree = { url: v.prSel.url, head: "h9", path: "/h/w" }; v.head = "h9";
   v.find = { ...v.find, reports: {}, status: { [f.id]: { s: "progress", fixHead: "h1", at } } };
   S.exec = async (cmd, args) => { if (cmd === "git" && args[2] === "log") { calls.push(args); return { code: 0, stdout: log, stderr: "" }; } return { code: 1, stdout: "", stderr: "stub" }; };
-  // The fix job: a sub-agent's, with no commit reported. Its age decides, unless its terminal is alive.
+  // The fix job: a sub-agent's, with no commit reported. Its terminal's status decides, else its age.
   const job = (age) => ({ id: "j9", branch: "fix/2-z", path: "/h/f-j9", base: "/h/w", head: "h1", items: [{ kind: "finding", id: f.id }], target: "sub", terminal: "t9", at: Date.now() - age, state: "running" });
   const fixes = (list) => { v.threadDoc = { ...v.threadDoc, [v.threadKey()]: { ...(v.threadDoc[v.threadKey()] ?? {}), fixes: list } }; };
   const tab = (what) => { S.ids = new Set(); S.texts = new Set(); act(v, "findings", what); const got = { ids: [...S.ids], texts: [...S.texts] }; S.ids = S.texts = null; return got; };
@@ -1336,10 +1336,10 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
   assert.ok(got.texts.some((x) => x === "In the PR · 1") && !got.texts.includes("Fix in progress"), "the row says In the PR");
   assert.ok(got.ids.includes(`rv-fch-${f.id}`), "and it offers Verify");
   assert.equal(v.stageTip(f), "A commit touching library/reminders.py landed after this fix was sent: abc1234 (not verified). Its agent is no longer running and no commit was reported, so this answer comes from the file's commits.");
-  // The same old job, its terminal alive: working still, whatever its age.
-  S.terminals = [{ address: "t9", state: "live" }];
+  // The same old job, its terminal reporting it works: working still, whatever its age.
+  S.terminals = [{ address: "t9", state: "live", status: { app: "opencode", state: "working" } }];
   v.fileLandedTick(cx); await settle();
-  assert.deepEqual([v.fileFix(f), v.fgroup(f)], [null, "progress"], "a live terminal keeps it working, however old the job");
+  assert.deepEqual([v.fileFix(f), v.fgroup(f)], [null, "progress"], "a working terminal keeps it working, however old the job");
   assert.equal(v.stageTip(f), "A fix agent is working on this finding; nothing is checked yet.");
   v.ffocus = null; S.exec = null; S.terminals = wasTerminals; v.worktree = null;
 }
@@ -1363,14 +1363,59 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
   const fixes = (list) => { v.threadDoc = { ...v.threadDoc, [v.threadKey()]: { ...(v.threadDoc[v.threadKey()] ?? {}), fixes: list } }; };
   fixes([main("j1", touched.id, 0), main("j2", untouched.id, 0)]);
   const young = v.fixLiveSig();
-  assert.equal(young, "j1:0:y|j2:0:y", "a young job with no terminal still reads young");
+  assert.equal(young, "j1:0:-:-:y|j2:0:-:-:y", "a young job with no terminal still reads young");
   assert.deepEqual([v.fstage(touched), v.fstage(untouched)], ["progress", "progress"], "while the job is young, both keep its word");
   // The same two jobs, ten minutes on, nothing else touched.
   fixes([main("j1", touched.id, 601000), main("j2", untouched.id, 601000)]);
-  assert.equal(v.fixLiveSig(), "j1:0:o|j2:0:o", "past ten minutes the same jobs read old");
+  assert.equal(v.fixLiveSig(), "j1:0:-:-:o|j2:0:-:-:o", "past ten minutes the same jobs read old");
   assert.notEqual(v.fixLiveSig(), young, "the signature changes at the boundary");
   assert.deepEqual([v.fstage(touched), v.fstage(untouched)], ["in_pr", "in_pr"], "and stages() answers from the file: the commit touched both");
   v.fileLogs = null;
+}
+// MR 1513's shape: a fix job two days old whose terminal is live but idle, and both findings' reports name a commit the
+// PR head carries. The agent finished and pushed, so the rows read In the PR, not Fix in progress, and the facts do not
+// say the agent works. A working terminal keeps Fix in progress with Go to tab. A terminal that goes idle keeps the row
+// for the grace and then flips, and the signature carries the status, so the stage map is made again when it changes.
+{
+  const v = await open({ ...PR2, analysis: fx("analysis-s.json"), findings: fx("findings-s.json") });
+  const a = v.findings().find((f) => f.file === "library/reminders.py"), b = v.findings().find((f) => f.file === "library/handler.py");
+  assert.ok(a && b && a.id !== b.id, "two findings for one fix job");
+  const wasTerminals = S.terminals, realNow = Date.now, t0 = realNow(), sha = "2029905a";
+  const st = () => ({ s: "progress", fixHead: "h1", at: "2026-11-28T19:47:00Z" }), rep = (f) => ({ id: f.id, status: "fixed", commit: sha, note: "done" });
+  const job = { id: "j1513", terminal: "t2c", tab: "tab1513", target: "main", branch: "pr-review/1513", folder: "/h/pr-review-1513", at: t0 - 172800000, state: "running", items: [a, b].flatMap((f) => f.ids).map((id) => ({ kind: "finding", id })) };
+  const fixes = () => { const k = v.threadKey(); v.threadDoc = { ...v.threadDoc, [k]: { ...(v.threadDoc[k] ?? {}), fixes: [job] } }; };
+  const row = (what) => { S.ids = new Set(); S.texts = new Set(); act(v, "findings", what); const got = { ids: [...S.ids], texts: [...S.texts] }; S.ids = S.texts = null; return got; };
+  try {
+    v.head = "h9"; v.ffocus = a.id;
+    v.find = { ...v.find, status: { [a.id]: st(), [b.id]: st() }, reports: { [a.id]: rep(a), [b.id]: rep(b) } };
+    v.landed = { head: "h9", map: { [sha]: "in" } };
+    fixes(); S.terminals = [{ address: "t2c", state: "live", status: { app: "opencode", state: "idle" } }];
+    assert.deepEqual([v.fgroup(a), v.fgroup(b)], ["in_pr", "in_pr"], "both reported commits are in the PR, whatever the agent's status");
+    const got = row("the fix after its agent finished and pushed");
+    assert.ok(got.texts.some((x) => x.startsWith("In the PR · 2")) && got.texts.includes("In the PR"), "the rows say In the PR");
+    assert.ok(got.ids.includes(`rv-fch-${a.id}`), "and offer Verify");
+    assert.ok(!got.texts.includes("Fix in progress"), "nothing is listed as in progress");
+    const agent = v.fixFacts(a).find(([l]) => l === "Agent")?.[1] ?? "";
+    assert.equal(agent, "the PR's agent (t2c), idle", "the facts say the agent is idle, not working");
+    const idleSig = v.fixLiveSig();
+    assert.match(idleSig, /^j1513:1:idle:i:/, "the signature carries the terminal's status and its idle band");
+    // The same job, nothing reported and the terminal working: Fix in progress with Go to tab.
+    v.find = { ...v.find, reports: {} };
+    S.terminals = [{ address: "t2c", state: "live", status: { app: "opencode", state: "working" } }];
+    const workingSig = v.fixLiveSig();
+    assert.notEqual(workingSig, idleSig, "the signature differs between working and idle");
+    assert.deepEqual([v.fstage(a), v.fgroup(a)], ["progress", "progress"], "a working agent keeps the fix in progress");
+    const work = row("the same job, its agent working");
+    assert.ok(work.texts.some((x) => x.startsWith("Fix in progress · 2")) && work.texts.includes("Go to tab"), "the row says Fix in progress, with Go to tab");
+    // The terminal goes idle: the grace keeps the row, and two minutes later it flips.
+    Date.now = () => t0;
+    S.terminals = [{ address: "t2c", state: "live", status: { app: "opencode", state: "idle" } }];
+    assert.equal(v.fgroup(a), "progress", "a terminal that just went idle keeps its row for the grace");
+    assert.match(v.fixLiveSig(), /^j1513:1:idle:i:/, "inside the grace");
+    Date.now = () => t0 + 121000;
+    assert.equal(v.fixLiveSig().split("|")[0], "j1513:1:idle:o:o", "past the grace the idle band says outside");
+    assert.deepEqual([v.fstage(a), v.fgroup(a)], ["ended", "unresolved"], "an idle agent past the grace is not working: the fix ended");
+  } finally { Date.now = realNow; S.terminals = wasTerminals; v.landed = null; v.ffocus = null; }
 }
 // A fix whose agent is gone with nothing to show (pr.js fixStage "ended"): the row is back in Unresolved, says so, and
 // offers Fix again, with nothing to go to, apply or discard. The shape of MR 1510: a main job with no terminal, two
@@ -1399,8 +1444,8 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
     && !got.texts.some((x) => x.startsWith("Not verified yet: Verify checks the commit")), "its steps ask for another try, not for a check there is nothing to run");
   // The same job young, its terminal live: its agent works, so the row keeps Fix in progress and Go to fix.
   fixes([job({ terminal: "t9", at: t0 })]);
-  S.terminals = [{ address: "t9", state: "live" }];
-  assert.deepEqual([v.fstage(f), v.fgroup(f)], ["progress", "progress"], "a live terminal keeps it in progress");
+  S.terminals = [{ address: "t9", state: "live", status: { app: "opencode", state: "working" } }];
+  assert.deepEqual([v.fstage(f), v.fgroup(f)], ["progress", "progress"], "a working terminal keeps it in progress");
   got = tab("a fix agent still working");
   assert.ok(got.texts.some(under("Fix in progress")) && !got.texts.includes("fix ended without a result"), "the row says Fix in progress, with no badge");
   assert.ok(got.ids.includes(`rv-fgo-${f.id}`), "and Go to fix opens its terminal");
