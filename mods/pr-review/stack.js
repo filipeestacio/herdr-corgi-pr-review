@@ -16,6 +16,10 @@ import { TYPE } from "./views.js"; // the text sizes (U34)
 export const STATUS_COLOR = { new: "ansi2", added: "ansi2", changed: "accent", unchanged: "muted", removed: "ansi1", replaced: "ansi3" }; // replaced: infra.js, a resource that may be replaced
 export const SEVERITY_COLOR = { critical: "ansi1", high: "ansi1", medium: "ansi3", low: "ansi4", minimal: "ansi2" };
 const GLYPH = { external: "⇢", component: "◧", data: "⛁", service: "⚙", "api·service": "⇄", api: "⇄", context: "</>", queue: "☰", job: "⏱", ui: "▣" };
+// A glyph from a map for a type from data: a name that Object's prototype also carries ("constructor", the language
+// server's SymbolKind 9) must not return the inherited member, which child() refuses.
+const ownGlyph = (map, key, fallback) => (Object.prototype.hasOwnProperty.call(map, key) ? map[key] : fallback);
+export const nodeGlyph = (type) => ownGlyph(GLYPH, type, "◇");
 
 // A small "spec" tag: the element is only in the PR description/ticket, not found in the diff.
 export const specTag = (t, id) => div().id(id).flex_none().px(4).rounded(4).border_1().border_dashed().border_color(t.ansi5).text_size(TYPE.micro).text_color(t.ansi5).tooltip(SPEC_TIP).child("spec");
@@ -173,7 +177,7 @@ export function archView(L, t, id, onNode, decorate, opts = {}) {
       .when(!opts.onFocus && open, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((ev, cx) => onNode(n, ev, cx)))
       .when(Boolean(opts.onHover), (e) => e.on_hover((on, cx) => opts.onHover(on ? n.id : null, cx)))
       .child(h_flex().gap(6).items_start().text_size(TYPE.small)
-        .child(div().id(`${id}-gl${i}`).flex_none().h(17).text_color(t.muted).when(Boolean(n.type), (e) => e.tooltip(`Type: ${n.type}`).accessibility_label(`Type: ${n.type}`)).child(GLYPH[n.type] ?? "◇"))
+        .child(div().id(`${id}-gl${i}`).flex_none().h(17).text_color(t.muted).when(Boolean(n.type), (e) => e.tooltip(`Type: ${n.type}`).accessibility_label(`Type: ${n.type}`)).child(nodeGlyph(n.type)))
         // Its trust zone as a small dot (opts.zones); ringed when it is really reachable from further out (opts.effective).
         .when(Boolean(zoneById.get(n.zone)), (e) => { const z = zoneById.get(n.zone), eff = opts.effective?.get(n.id);
           return e.child(div().id(`${id}-z${i}`).flex_none().mt(4).w(9).h(9).rounded_full().bg(trustColor(t, z.trust)).when(Boolean(eff), (x) => x.border_2().border_color(t.ansi1))
@@ -197,7 +201,7 @@ export function archView(L, t, id, onNode, decorate, opts = {}) {
   // line leaves the card.
   const states = L.nodes.flatMap((n, i) => (n.stateTop === null || n.stateTop === undefined ? [] : [dim(v_flex().id(`${id}-s${i}`).absolute()
     .left(n.x + 10).top(n.y + n.stateTop).w(n.w - 14).children(n.states.map((s, k) => h_flex().id(`${id}-s${i}-${k}`).h(ARCH.ROW).gap(6).items_center().text_size(TYPE.micro).tooltip(`${s.type ?? "state"}: ${s.name}${s.calls ? " (calls a component)" : ""}`)
-      .child(div().flex_none().w(14).text_color(s.source !== "existing" && (s.status === "new" || s.status === "changed") ? t.accent : t.muted).child(STATE_GLYPH[s.type] ?? "▭"))
+      .child(div().flex_none().w(14).text_color(s.source !== "existing" && (s.status === "new" || s.status === "changed") ? t.accent : t.muted).child(ownGlyph(STATE_GLYPH, s.type, "▭")))
       .child(div().flex_1().min_w(0).truncate().text_color(s.source === "spec" || s.source === "existing" ? t.muted : t.foreground).child(s.name))
       .when(s.source === "spec", (e) => e.child(specTag(t, `${id}-s${i}-${k}-sp`)))
       .when(Boolean(s.calls), (e) => e.child(div().flex_none().text_color(t.muted).child("→"))))), dimN(n), cardFade)]));
@@ -524,7 +528,7 @@ export function stateView(L, t, id, onJump, marks = null) {
     const st = sourceStyle(n.source), lit = n.changed && st.tone !== "muted";
     const card = v_flex().id(`${id}-n${i}`).absolute().left(n.x).top(n.y).w(n.w).h(n.h).px(8).py(5).gap(1).rounded(6).border_1().border_color(lit ? t.accent : t.border).when(st.dashed, (e) => e.border_dashed()).bg(t.background)
       .when(Boolean((n.at || n.evidence) && onJump), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Jump to this place in the code").on_click((_e, cx) => { onJump(n.at ?? n.evidence, cx); cx.stop_propagation(); }))
-      .child(h_flex().gap(5).items_center().text_size(TYPE.small).child(div().flex_none().text_color(t.muted).child(SM_GLYPH[n.type] ?? "▭"))
+      .child(h_flex().gap(5).items_center().text_size(TYPE.small).child(div().flex_none().text_color(t.muted).child(ownGlyph(SM_GLYPH, n.type, "▭")))
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(lit ? t.accent : st.tone === "muted" ? t.muted : t.foreground).child(n.label ?? n.id))
         .when(Boolean(st.chip), (e) => e.child(specTag(t, `${id}-n${i}-sp`)))
         .when(n.kind === "block", (e) => e.child(div().flex_none().text_size(TYPE.micro).text_color(t.muted).child(n.type ?? ""))))

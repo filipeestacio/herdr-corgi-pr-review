@@ -1125,21 +1125,26 @@ const reachAssumed = (f) => (f.path_certainty ?? f.certainty) === "assumed";
 // the bar's excerpt ("⛨ 2 high · 0/5 criteria"), from the same parts so the two never disagree.
 // oldRules: the security run was made under older rules of the security view (secNote); the ⛨ count then says so
 // ("older rules, re-run"), in the line and in the bar, because what carries ⛨ through one of its threats may change.
+// Every key a part can carry, in the order the parts appear: the Overview draws one element per key and a test fails
+// when a key here has no entry in its go map, so a new part cannot first show up as a crash in the window.
+export const VERDICT_KEYS = ["security", "criteria", "findings", "in_pr", "checks", "verify"];
 export function verdictParts(l, c, { failed = 0, toVerify = 0, oldRules = false } = {}) {
   const sec = l.security, secHigh = sec.filter((f) => f.severity === "high").length;
   const inPr = c.in_pr ? `${c.in_pr} in the PR to verify` : null; // a fix the PR carries, waiting on a check
   const open = c.unresolved ? (inPr ? `${count(c.unresolved, "unresolved finding")} · ${inPr}` : count(c.unresolved, "unresolved finding")) : inPr ? `0 unresolved · ${inPr}` : "No unresolved findings";
   const assumed = sec.filter(reachAssumed).length, old = oldRules ? " (older rules, re-run)" : ""; // words, not the noun "reach": that an attacker gets there is assumed
   const notes = [!assumed ? null : assumed === sec.length ? "assumed reachable" : `${assumed} assumed reachable`, oldRules && "older rules, re-run"].filter(Boolean), reach = notes.length ? ` (${notes.join("; ")})` : "";
-  return [sec.length === 1 && { key: "security", text: `1 security cause, ${sec[0].severity}${reach}`, short: `⛨ 1 ${sec[0].severity}${old}`, tone: "security" },
-    sec.length > 1 && { key: "security", text: `${sec.length} security causes, ${secHigh || "none"} high${reach}`, short: `${secHigh ? `⛨ ${secHigh} high` : `⛨ ${sec.length}`}${old}`, tone: "security" },
-    l.criteria > 0 && { key: "criteria", text: metText(l), short: `${l.met}/${l.criteria} criteria`, tone: l.met === l.criteria ? "ok" : "plain" },
-    !sec.length && !l.criteria && { key: "findings", text: open, short: open, tone: c.unresolved || c.in_pr ? "plain" : "ok" },
+  const parts = {
+    security: sec.length === 1 ? { key: "security", text: `1 security cause, ${sec[0].severity}${reach}`, short: `⛨ 1 ${sec[0].severity}${old}`, tone: "security" }
+      : sec.length > 1 ? { key: "security", text: `${sec.length} security causes, ${secHigh || "none"} high${reach}`, short: `${secHigh ? `⛨ ${secHigh} high` : `⛨ ${sec.length}`}${old}`, tone: "security" } : null,
+    criteria: l.criteria > 0 ? { key: "criteria", text: metText(l), short: `${l.met}/${l.criteria} criteria`, tone: l.met === l.criteria ? "ok" : "plain" } : null,
+    findings: !sec.length && !l.criteria ? { key: "findings", text: open, short: open, tone: c.unresolved || c.in_pr ? "plain" : "ok" } : null,
     // With a security cause or a task speaking, the findings part above is not there: the fixes in the PR still are,
     // so a verdict that reads "Request changes" for them says what is missing.
-    Boolean(sec.length || l.criteria) && inPr && { key: "in_pr", text: inPr, short: inPr, tone: "plain" },
-    failed > 0 && { key: "checks", text: `${count(failed, "check")} failed`, short: `${count(failed, "check")} failed`, tone: "plain" },
-    toVerify > 0 && { key: "verify", text: `${count(toVerify, "fix", "fixes")} to verify`, short: `${count(toVerify, "fix", "fixes")} to verify`, tone: "plain" }].filter(Boolean);
+    in_pr: Boolean(sec.length || l.criteria) && inPr ? { key: "in_pr", text: inPr, short: inPr, tone: "plain" } : null,
+    checks: failed > 0 ? { key: "checks", text: `${count(failed, "check")} failed`, short: `${count(failed, "check")} failed`, tone: "plain" } : null,
+    verify: toVerify > 0 ? { key: "verify", text: `${count(toVerify, "fix", "fixes")} to verify`, short: `${count(toVerify, "fix", "fixes")} to verify`, tone: "plain" } : null };
+  return VERDICT_KEYS.map((k) => parts[k]).filter(Boolean);
 }
 
 // What the PR does, as a labeled list [[label, [{text, source?, evidence?}]]]: the analysis' whatChanged {adds,
