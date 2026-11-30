@@ -1694,11 +1694,13 @@ export const ReviewMode = {
     return this.findings().filter((f) => f.ids.some((id) => own.has(id)) || (!f.step && files.has(f.file)));
   },
   // A layer's findings split as its rows word them: open (the groups that still need work) for its count, inPr (the
-  // fixes the PR carries, waiting on a check) for its tooltip, so neither hides the other. m: the review's split
-  // (findingsByGroup), which a list of layers asks once and passes down; a layer only takes its share of it.
-  layerCounts(s, m = this.findingsByGroup()) {
+  // fixes the PR carries, waiting on a check) for its tooltip, so neither hides the other. groups: the review's split
+  // (findingsByGroup: the id sets), which a list of layers asks once and passes down; a layer only takes its share of
+  // it. This is not the diff's side-by-side choice (rowLayout's boolean of the same word, called split): that one is a
+  // boolean, and openIds of a boolean throws.
+  layerCounts(s, groups = this.findingsByGroup()) {
     const fs = this.layerFindings(s);
-    return { open: fs.filter((f) => m.openIds.has(f.id)), inPr: fs.filter((f) => m.inPrIds.has(f.id)) };
+    return { open: fs.filter((f) => groups.openIds.has(f.id)), inPr: fs.filter((f) => groups.inPrIds.has(f.id)) };
   },
   // The fix a finding was sent to: its newest job, also once applied or discarded.
   fixJob(f) { return [...this.fixes()].reverse().find((j) => j.items.some((x) => f.ids.includes(x.id))) ?? null; },
@@ -4204,9 +4206,9 @@ export const ReviewMode = {
 
   // ---- render: the left column
 
-  stepRow(s, i, t, split = null) {
+  stepRow(s, i, t, groups = null) {
     const on = i === this.cur && !this.page, done = this.done(s), files = this.filesOf(s), seen = files.filter((p) => this.prog.seen.has(p)).length;
-    const list = on && !s.pseudo, lc = this.layerCounts(s, split ?? undefined), w = worst(lc.open), n = (k) => `${k} unresolved ${k === 1 ? "finding" : "findings"}`,
+    const list = on && !s.pseudo, lc = this.layerCounts(s, groups ?? undefined), w = worst(lc.open), n = (k) => `${k} unresolved ${k === 1 ? "finding" : "findings"}`,
       inPr = lc.inPr.length ? ` · ${lc.inPr.length} ${lc.inPr.length === 1 ? "fix" : "fixes"} in the PR, not verified yet` : "";
     const acc = s.pseudo ? null : layerAccess(this.ai?.access, files); // a way in or a right this layer adds, finding or not
     // Title and marks only: the layer's sentence is in its head over the code (once it is open) and in this tooltip.
@@ -4430,7 +4432,7 @@ export const ReviewMode = {
   },
 
   stepsPane(t, cx) {
-    const steps = this.steps(), ai = this.ai, m = model(), all = this.patch ?? [], viewed = all.filter((f) => this.prog.seen.has(f.path)).length, split = this.findingsByGroup();
+    const steps = this.steps(), ai = this.ai, m = model(), all = this.patch ?? [], viewed = all.filter((f) => this.prog.seen.has(f.path)).length, groups = this.findingsByGroup();
     const run = (label) => div().id("rv-run").tooltip("Starts the AI analysis: one model call, it can take several minutes").px(12).h(30).flex().items_center().rounded(8).text_size(TYPE.body).bg(t.solid).text_color(t.solid_foreground)
       .cursor_pointer().on_click((_e, cx) => this.loadAi(cx, "run")).child(label);
     const attention = this.prSel ? this.attention() : [];
@@ -4493,7 +4495,7 @@ export const ReviewMode = {
         .child(v_flex().id("rv-steps-left").absolute().inset_0().overflow_y_scroll().track_scroll(this.leftScroll).p(8).gap(4)
           .child(h_flex().flex_none().mt(2).px(10).gap(8).items_center().text_size(TYPE.small).font_semibold().text_color(t.muted)
             .child(div().flex_1().child("LAYERS")).child(div().id("rv-lv-seen").tooltip("Files you ticked as viewed; a layer is ticked once all its files are").child(`${viewed} of ${all.length} files viewed`)))
-          .children(steps.map((s, i) => this.stepRow(s, i, t, split))))
+          .children(steps.map((s, i) => this.stepRow(s, i, t, groups))))
         .child(Scrollbar.vertical("rv-steps-left").absolute().inset_0()));
   },
 

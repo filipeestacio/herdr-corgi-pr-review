@@ -300,6 +300,10 @@ big PRs into cohort passes and a merge pass under one cap.
   and show the whole text as a tooltip.
 - A column with more than 7 cards keeps barycentre order only (no exhaustive crossing search).
 - Without the Claude `/code-review` command the Claude reviewer runs as a plain prompt.
+- A frame that throws is Herdr's banner ("This view could not be re-rendered; showing the last version that worked")
+  and nothing else: `herdr-app status` reports files and mods, never frames. The review writes each exception with its
+  stack to `pr-data/render-errors.jsonl` (one line per distinct failure, the newest 50), so a frame that breaks can be
+  read from outside.
 - Nothing installs programs: Setup only pre-types commands.
 
 - Explore trusts a folder only when it is your github.com repo or you trusted it; anything else starts in Restricted

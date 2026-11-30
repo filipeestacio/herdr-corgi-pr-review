@@ -69,6 +69,8 @@ setShared("pr-review.contexts", {
 
 **The clones this mod made** are recorded in `pr-data/clones.json`: `{"<owner>/<repo>": {"path": "/abs/clone", "at": 1795000000, "used": 1795600000}}`, epoch seconds, newest 200 repositories. `at` is when the clone was made, `used` when a checkout last used it, and only a clone `worktree.py` reports as `created` is added: a clone of the person's that the review found is never recorded, because only a clone this mod made may be removed. `cleanup.py check` lists what may go, with the reason for each one it keeps. `cleanup.py apply` removes them, and `apply --repo <owner/repo>` narrows to one repository. Both take the clone roots as repeated `--root` and Herdr's worktrees folder as `--worktrees`. A clone goes when it was unused for 30 days, its tree is clean, its host reports no open PR or MR, and no review worktree of that repository was used within those days.
 
+**A frame that threw** is kept in `pr-data/render-errors.jsonl`: one JSON line per distinct failure, `{at, url, head, tab, page, step, error, stack}`, the newest 50, and a repeat of the last line is not written again. Herdr's banner names no exception, and `herdr-app status` reports files and mods, never frames, so this is where a broken frame says what it was drawing.
+
 **Draw the minimized entry in your own bar**: keep the `mini` part in the layout with props `{"part": "mini", "headless": true}`
 in a block of 0 px (it draws nothing, but takes Go to's `pr.goto` and writes `review.mini`), draw `review.mini`, and
 ask for Resume with `setShared("review.resume", { at: Date.now() })`; `setShared("review.minimized", null)` removes the entry.

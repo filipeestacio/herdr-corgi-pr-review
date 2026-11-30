@@ -2372,4 +2372,40 @@ S.props = null;
     S.exec = was.exec; S.spaces = was.spaces; S.props = null; S.texts = null; S.tips = null;
   }
 }
+// A frame that throws: Herdr shows its banner and the last good frame, and `herdr-app status` says nothing about it. The
+// review keeps the exception and its stack itself, in pr-data/render-errors.jsonl: one line per distinct failure (a
+// broken frame is drawn on every change), the newest 50, and the render still throws to the caller.
+{
+  const file = "/h/pr-data/render-errors.jsonl", lines = () => (S.files.get(file) ?? "").split("\n").filter(Boolean).map((x) => JSON.parse(x));
+  const v = await open({ diff: fx("pr2.diff"), analysis: fx("analysis.json"), findings: fx("findings.json") });
+  const was = S.writes;
+  S.writes = true; S.files.delete(file); // as Herdr writes: a file the review may append to
+  const boom = (msg) => { v.stepsPane = () => { throw new Error(msg); }; };
+  const drawAlone = () => { v.cur = 1; return v.render(cx); }; // the same frame, drawn again: its fields are pinned here
+  try {
+    v.tab = "steps"; v.page = null; // the Analysis tab: stepsPane draws the layers
+    boom("a layer drew nothing");
+    assert.throws(drawAlone, /a layer drew nothing/, "the render throws on: Herdr keeps its banner and last frame");
+    await settle();
+    const one = lines()[0];
+    assert.ok(one, "the failure is written where it can be read");
+    assert.deepEqual([one.error, one.tab, one.page, one.step], ["Error: a layer drew nothing", "steps", null, 1], "with what the frame was drawing");
+    assert.equal(one.url, "https://github.com/saefty/corgi-demo/pull/2", "and the PR");
+    assert.equal(one.head, v.worktree?.head ?? v.head ?? null, "and the head it read");
+    assert.match(String(one.stack), /a layer drew nothing/, "its stack is there, so the failure names itself");
+    assert.ok(Date.parse(one.at) > 0, "and when it was drawn");
+    // The same failure drawn again: one line, not one per frame.
+    assert.throws(drawAlone, /a layer drew nothing/);
+    await settle(); assert.equal(lines().length, 1, "the same frame twice writes once");
+    // Another failure is its own line.
+    boom("the second failure");
+    assert.throws(drawAlone, /the second failure/);
+    await settle(); assert.equal(lines().length, 2, "a different message writes a second line");
+    // The file keeps the newest 50, the oldest goes.
+    for (let k = 0; k < 60; k++) { boom(`failure ${k}`); assert.throws(drawAlone); await settle(); }
+    const got = lines();
+    assert.equal(got.length, 50, "at most 50 lines");
+    assert.deepEqual([got[0].error, got.at(-1).error], ["Error: failure 10", "Error: failure 59"], "the newest 50, the oldest dropped");
+  } finally { S.writes = was; S.files.delete(file); v.stepsPane = R.stepsPane; }
+}
 console.log(`smoke ok: ${shown} frames`);
