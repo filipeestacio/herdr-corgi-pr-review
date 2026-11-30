@@ -336,6 +336,54 @@ S.files.set("/h/pr-data/prs.json", JSON.stringify({ generated: new Date().toISOS
   w.loadSource(cx); await flush(); assert.equal(w.sourceNow(), "repo", "no PR on a branch here: the source it was");
   S.exec = null; S.panes = null; S.terminals = null; S.focused = null; S.spaces = [{ id: "s1", active: true, folder: "/repo", tabs: [] }];
 }
+// ---- "Review requested": both hosts asked, merged by url, and a host that cannot be asked leaves the other's rows
+{
+  const ok = (stdout) => ({ code: 0, stdout, stderr: "" }), asked = [];
+  const ghPr = (n, ts) => ({ repository: { nameWithOwner: n === 9 ? "o/r" : "o/other" }, number: n, title: `PR ${n}`, author: { login: "ann" },
+    updatedAt: ts, url: `https://github.com/${n === 9 ? "o/r" : "o/other"}/pull/${n}`, isDraft: false });
+  const mr = (n, ts) => ({ number: n, title: `MR ${n}`, url: `https://gitlab.com/g/sub/p/-/merge_requests/${n}`, state: "open", isDraft: false,
+    headRefName: "x", headRefOid: `h${n}`, baseRefName: "main", updatedAt: ts, reviewDecision: null, additions: null, deletions: null,
+    author: { login: "bob" }, repo: "g/sub/p" });
+  S.props = {}; S.files.set("/h/pr-data/prs.json", JSON.stringify({ generated: "x", prs: [] }));
+  for (const k of ["pr.selected", "pr.sourceBy", "pr.fromReview", "pr.source", "worktrees.api", "worktrees.prs.review"]) Map.prototype.set.call(S.store, k, null);
+  S.spaces = [{ id: "s1", active: true, folder: "/repo", tabs: [] }]; S.panes = null; S.terminals = null; S.focused = null;
+  let signedIn = true, empty = false;
+  S.exec = async (cmd, args) => { asked.push(`${cmd} ${args.slice(0, 3).join(" ")}`);
+    if (cmd === "gh" && args[0] === "search") return ok(JSON.stringify(empty ? [] : [ghPr(9, "2026-11-27T10:00:00Z"), ghPr(3, "2026-11-26T10:00:00Z")]));
+    if (cmd === "python3" && args[1] === "reviewer_requests") return signedIn
+      ? ok(JSON.stringify(empty ? [] : [mr(7, "2026-11-28T10:00:00Z"), mr(8, "2026-11-25T10:00:00Z"), mr(7, "2026-11-28T10:00:00Z")]))
+      : { code: 1, stdout: "", stderr: "glab: not signed in\n" };
+    return { code: 1, stdout: "", stderr: "stub" }; };
+  const v = new PrReview(); v.init({}, cx); await flush(); v.spaceSlug = { slug: "o/r", root: "/repo", host: "github" };
+  await v.loadList("review", cx, { space: "s1", stale: () => false, force: true });
+  assert.deepEqual(asked.filter((c) => c.startsWith("gh search") || c.includes("reviewer_requests")).length, 2, `both hosts asked once: ${asked}`);
+  assert.ok(asked.some((c) => c.startsWith("gh search prs --review-requested=@me")), asked.join("; "));
+  assert.ok(asked.some((c) => c.endsWith("reviewer_requests")), asked.join("; "));
+  assert.deepEqual(v.srcLists.review.prs.map((p) => [p.number, p.repo, p.source]), [[9, "o/r", "review"], [3, "o/other", "review"], [7, "g/sub/p", "review"], [8, "g/sub/p", "review"]],
+    "GitHub's rows then GitLab's, one copy of each url");
+  assert.deepEqual(v.srcLists.review.prs.map((p) => p.cwd), ["/repo", null, null, null], "the space's repo has its checkout, the others none");
+  assert.deepEqual([v.srcLists.review.prs[0].headSha, v.srcLists.review.prs[2].head], [null, "x"], "a GitHub search row has no head until it opens; GitLab's answer carries one");
+  assert.equal(v.srcLists.review.why ?? null, null, "both answered: no sentence to add");
+  // One host signed out: the other's rows stay, and one sentence names the host that could not be asked.
+  signedIn = false; await v.loadList("review", cx, { space: "s1", stale: () => false, force: true });
+  assert.deepEqual(v.srcLists.review.prs.map((p) => p.number), [9, 3], "GitLab could not be asked: GitHub's rows are still listed");
+  assert.match(v.srcLists.review.why, /^GitLab could not be asked: glab: not signed in\.$/, v.srcLists.review.why);
+  assert.equal(v.srcLists.review.error, undefined, "one host failing is not the list's error");
+  // Both empty: no sentence of its own, so the list keeps "No open review requests".
+  signedIn = true; empty = true; await v.loadList("review", cx, { space: "s1", stale: () => false, force: true });
+  assert.deepEqual([v.srcLists.review.prs, v.srcLists.review.why ?? null, v.srcLists.review.error], [[], null, undefined]);
+  // GitLab signed out and GitHub with nothing: the same sentence, this time naming the host that was not asked.
+  signedIn = false; await v.loadList("review", cx, { space: "s1", stale: () => false, force: true });
+  Map.prototype.set.call(S.store, "pr.source", "review"); v.picking = true; S.texts = new Set(); v.render(cx); const drawn = S.texts; S.texts = null; v.picking = false;
+  assert.ok(drawn.has("GitLab could not be asked: glab: not signed in."), [...drawn].filter((t) => t.includes("request") || t.includes("asked")).join(" | "));
+  Map.prototype.set.call(S.store, "pr.source", null);
+  // Neither answered: the list's own error line says why.
+  signedIn = false; S.exec = async () => ({ code: 1, stdout: "", stderr: "gh: not signed in" });
+  await v.loadList("review", cx, { space: "s1", stale: () => false, force: true });
+  assert.equal(v.srcLists.review.error, "gh: not signed in", "no host answered: the error line");
+  S.exec = null;
+}
+
 // ---- the diff's colors: a file whose slice never came back is given up and stays plain, and so is one whose scanner throws
 {
   const v = new PrReview(); v.init({}, cx); await flush();

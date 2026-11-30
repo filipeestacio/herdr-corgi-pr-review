@@ -10,6 +10,7 @@
   python3 mrs.py post <merge request url> <payload.json>   one discussion per comment, then the summary note
   python3 mrs.py branches <group/project> <branch> ...   open MRs of these source branches
   python3 mrs.py mine                        open MRs assigned to you or opened by you, in the projects you can see
+  python3 mrs.py reviewer_requests           open MRs waiting for your review, in the projects you can see
 
 Every call goes through `glab`, which must be signed in (`glab auth login`). A failure prints the reason to stderr and
 exits 1; the caller shows it as the list's or the diff's error.
@@ -23,6 +24,7 @@ from urllib.parse import quote
 
 GLAB = ["glab"]
 URL = re.compile(r"^https://([\w.-]+)/(.+?)/-/merge_requests/(\d+)")
+WHO = {}  # the person's own username, from the CLI, kept for this process only
 
 
 def run(args, cwd=None, stdin=None):
@@ -226,12 +228,44 @@ def mine():
     return out
 
 
+def username():
+    """The person's own GitLab username, as the CLI's answer to `glab api user` gives it: never one kept in code or
+    config. Asked once per process; a CLI that is not signed in stops the script with its reason."""
+    if "name" not in WHO:
+        got = json.loads(run(GLAB + ["api", "user"]))
+        name = str(got.get("username") or "").strip()
+        if not name:
+            raise SystemExit("glab api user: the answer names no username")
+        WHO["name"] = name
+    return WHO["name"]
+
+
+def reviewer_requests():
+    """Open merge requests that wait for the person's review, across every project they can see, newest first and at
+    most 50, as PR objects with the project's path under `repo`, which ghTarget needs to place them. The username is
+    the CLI's (`username`); a merge request whose link does not parse names no project: it is left out."""
+    who = username()
+    path = f"merge_requests?scope=all&state=opened&reviewer_username={quote(who, safe='')}&per_page=50"
+    found = json.loads(run(GLAB + ["api", path]) or "[]")
+    seen, out = set(), []
+    for m in sorted(found, key=lambda m: str(m.get("updated_at") or ""), reverse=True):
+        url, ref = m.get("web_url"), parse(m.get("web_url"))
+        if not ref or url in seen:
+            continue
+        seen.add(url)
+        out.append({**to_pr(m), "repo": ref["repo"]})
+    return out[:50]
+
+
 def main(argv):
     if len(argv) < 2:
         raise SystemExit(__doc__.strip().splitlines()[0])
     what = argv[1]
     if what == "mine":
         print(json.dumps(mine()))
+        return 0
+    if what == "reviewer_requests":
+        print(json.dumps(reviewer_requests()))
         return 0
     if len(argv) < 3:
         raise SystemExit(__doc__.strip().splitlines()[0])
