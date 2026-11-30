@@ -29,6 +29,66 @@ assert [p["url"] for p in got] == ["https://github.com/acme/api/pull/42", "https
                                    "https://github.com/acme/a/pull/1", "https://github.com/acme/b/pull/2"], got
 assert got[0] == {"url": "https://github.com/acme/api/pull/42", "repo": "acme/api", "number": 42, "at": "2026-11-01T10:00:00Z", "cwd": "/repo"}
 
+# A merge request opened with glab: the link comes from the output, with its nested group; --draft changes nothing
+# here, and a merge request created beside a PR keeps both entries.
+gl = [
+    use("g1", "Bash", command="glab mr create --draft --source-branch feat/x --title 'Add x'"),
+    res("g1", "Creating merge request for feat/x into main in g/sub/p\nhttps://gitlab.com/g/sub/p/-/merge_requests/12\n"),
+]
+assert prs.created(gl) == [{"url": "https://gitlab.com/g/sub/p/-/merge_requests/12", "repo": "g/sub/p", "number": 12,
+                            "at": "2026-11-01T10:00:00Z", "cwd": "/repo"}], prs.created(gl)
+both = gl + [use("g2", "Bash", command="gh pr create --fill"), res("g2", "https://github.com/acme/api/pull/43")]
+assert [p["url"] for p in prs.created(both)] == ["https://gitlab.com/g/sub/p/-/merge_requests/12", "https://github.com/acme/api/pull/43"], prs.created(both)
+
+# No link in the output: the branch's open MR, asked of mrs.py branches with the repo of the session's remote.
+import pathlib  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+real_run, asked = prs.subprocess.run, []
+
+
+def no_link(args, **kw):
+    asked.append(list(args))
+    if list(args[:4]) == ["git", "-C", "/repo", "remote"]:
+        return subprocess.CompletedProcess(args, 0, "git@gitlab.com:g/sub/p.git\n", "")
+    if str(args[1]).endswith("mrs.py") and args[2] == "branches":
+        return subprocess.CompletedProcess(args, 0, json.dumps([{"number": 13, "title": "x", "url": "https://gitlab.com/g/sub/p/-/merge_requests/13", "state": "open"}]), "")
+    return subprocess.CompletedProcess(args, 1, "", "no")
+prs.subprocess.run = no_link
+try:
+    fell = prs.created([use("g3", "Bash", command="glab mr create --source-branch feat/y"), res("g3", "Creating merge request for feat/y into main\n")])
+finally:
+    prs.subprocess.run = real_run
+assert fell == [{"url": "https://gitlab.com/g/sub/p/-/merge_requests/13", "repo": "g/sub/p", "number": 13,
+                 "at": "2026-11-01T10:00:00Z", "cwd": "/repo"}], fell
+assert asked[-1][-3:] == ["branches", "g/sub/p", "feat/y"], asked
+
+# The scan: a session that opened an MR with glab gets its entry, and its state comes from mrs.py view, not gh.
+with tempfile.TemporaryDirectory() as d:
+    root = pathlib.Path(d, "claude"); proj = root / "projects" / "-repo"; proj.mkdir(parents=True)
+    (proj / "12345678-1234-1234-1234-123456789abc.jsonl").write_text("\n".join([
+        use("g4", "Bash", command="glab mr create --source-branch feat/x --fill"),
+        res("g4", "https://gitlab.com/g/sub/p/-/merge_requests/13\n")]))
+    data, cache = prs.DATA, prs.CACHE
+    prs.DATA, prs.CACHE = pathlib.Path(d, "data"), pathlib.Path(d, "data", "cache")
+    view = {"number": 13, "title": "feat: x", "url": "https://gitlab.com/g/sub/p/-/merge_requests/13", "state": "open", "isDraft": False,
+            "headRefName": "feat/x", "headRefOid": "abc123", "baseRefName": "main", "updatedAt": "2026-11-01T10:00:00Z"}
+    seen = []
+
+    def view_only(args, **kw):
+        seen.append(list(args))
+        return subprocess.CompletedProcess(args, 0, json.dumps(view), "")
+    prs.subprocess.run = view_only
+    try:
+        report = prs.run({"dirs": [{"id": "d", "dir": str(root)}]})
+    finally:
+        prs.subprocess.run = real_run
+        prs.DATA, prs.CACHE = data, cache
+    assert [(p["url"], p["repo"], p["number"], p["title"], p["state"], p["head"], p["base"]) for p in report["prs"]] == \
+        [("https://gitlab.com/g/sub/p/-/merge_requests/13", "g/sub/p", 13, "feat: x", "open", "feat/x", "main")], report["prs"]
+    assert report["errors"] == [] and report["asked"] == 1, report
+    assert all(str(a[1]).endswith("mrs.py") and a[2] == "view" for a in seen), seen
+
 # Contexts by the plug-in's rules, first rule wins: folder rules on the session cwd, remote rules on the repo URL.
 rules = [{"path": "~/code/red", "context": "red"}, {"path": "~/code/blue", "context": "blue"},
          {"remote": "github\\.com[:/]acme/", "context": "blue"}, {"remote": "bookshelf", "context": "blue"}]

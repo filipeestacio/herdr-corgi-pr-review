@@ -2,8 +2,9 @@
 """Context around one PR for the review layout, no LLM: related PRs, CI checks, mergeability.
 
 argv[1]: JSON {url, head, base, worktree (a checkout of the repo, or null), files: [paths the PR changes], out}.
-Related: the 30 most recently updated other OPEN PRs of the repo that change the same files (gh pr list), and PRs
-MERGED into the base in the last 90 days that touched them (git log on the files, PR numbers from merge and squash
+Related: the 30 most recently updated other OPEN PRs of the repo that change the same files (gh pr list; on GitLab the
+project's open merge requests and each one's changes, four at a time, for the ones updated in the last 30 days), and
+PRs MERGED into the base in the last 90 days that touched them (git log on the files, PR numbers from merge and squash
 subjects). Checks: `gh pr checks`; mergeability: `gh pr view`. A stacked PR: when the base branch is the head branch of
 another open PR of the same repo, that PR is stacked_on {number, title, url} and its row in `open` has stacked true (the
 merge order is settled, so the overlap is no conflict to agree on). The other way round: an open PR whose base is
@@ -12,6 +13,7 @@ should start by itself for this diff, decided from the diff alone: {run, reasons
 Writes {at, head, open, merged, checks, mergeable, merge_state, stacked_on, stacked_above, security_trigger} to `out` (pr-data/cache,
 keyed by PR and head; prs.py --prune bounds that folder) and prints it.
 """
+import concurrent.futures
 import datetime as dt
 import fcntl
 import json
@@ -27,6 +29,7 @@ sys.dont_write_bytecode = True  # a .pyc written into the mod's folder reloads t
 import host
 
 OPEN_LIMIT, MERGED_DAYS, KEEP = 30, 90, 10
+RECENT_DAYS, WORKERS, MR_TIMEOUT = 30, 4, 20  # a merge request's changes: only the recent ones, four at a time, 20 s each
 PR_NUMBER = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)\s*$")
 
 
@@ -167,6 +170,50 @@ def glab_state(link):
     return checks, mergeable, state or None
 
 
+def recent(iso, days=RECENT_DAYS):
+    """Whether an API timestamp is inside the last `days`. A timestamp that is missing or not understood counts as
+    recent, so a difference in what the API returns never empties the list on its own."""
+    try:
+        when = dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return when >= dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
+
+
+def mr_files(project, iid):
+    """The paths one merge request changes, from its changes endpoint; [] when that call fails, so that MR simply has
+    no files to relate (the same as a `gh` call that fails leaving a PR without them)."""
+    try:
+        got = json.loads(run(["glab", "api", f"projects/{project}/merge_requests/{iid}/changes"], timeout=MR_TIMEOUT) or "{}")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return []
+    changes = (got.get("changes") if isinstance(got, dict) else got) or []
+    paths = [c.get("new_path") or c.get("old_path") for c in changes if isinstance(c, dict)]
+    return [p for p in paths if p]
+
+
+def glab_others(link, workers=WORKERS):
+    """A GitLab project's other open merge requests as main()'s `others` rows: {number (iid), title, url, files,
+    branch, base, fork: false}. The list is the project endpoint's 30 most recently updated open MRs; only the ones
+    updated in the last RECENT_DAYS are read, and each one's files come from its changes endpoint, four at a time with
+    20 s each. A call that fails leaves that MR with no files, as a failed `gh pr list` leaves the list empty today.
+
+    The answer is read once per PR head: review.js caches it as ctx-<hash>-<head>.json, so this cost falls on the first
+    open after a push, not on every render."""
+    project = quote(link["repo"], safe="")
+    try:
+        got = json.loads(run(["glab", "api", f"projects/{project}/merge_requests?state=opened&per_page={OPEN_LIMIT}&order_by=updated_at"]) or "[]")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return []
+    mrs = [m for m in got if isinstance(m, dict) and m.get("iid") and recent(m.get("updated_at"))][:OPEN_LIMIT]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        files = list(pool.map(lambda m: mr_files(project, m["iid"]), mrs))
+    return [{"number": m["iid"], "title": m.get("title"), "url": m.get("web_url"), "files": f,
+             "branch": m.get("source_branch"), "base": m.get("target_branch"), "fork": False} for m, f in zip(mrs, files)]
+
+
 def run(cmd, cwd=None, timeout=120):
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
     return r.stdout if r.returncode in (0, 8) else None  # gh pr checks exits 8 while checks are pending
@@ -240,12 +287,15 @@ def main(req):
     if not link:
         raise RuntimeError(f"Not a PR url: {req['url']}")
     gitlab, repo, number, files, wt = link["host"] == host.GITLAB, link["repo"], link["number"], req.get("files") or [], req.get("worktree")
-    raw = "[]"
-    if not gitlab and have("gh"):  # the other open PRs of this repo: a GitLab project's merge requests are not read yet
-        raw = run(["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", str(OPEN_LIMIT), "--json", "number,title,url,files,headRefName,baseRefName,isCrossRepository"]) or "[]"
-    others = [{"number": p["number"], "title": p["title"], "url": p["url"], "files": [f["path"] for f in p.get("files") or []],
-               "branch": p.get("headRefName"), "base": p.get("baseRefName"), "fork": bool(p.get("isCrossRepository"))}
-              for p in json.loads(raw) if p["number"] != number]
+    if gitlab:
+        others = [p for p in (glab_others(link) if have("glab") else []) if p["number"] != number]
+    else:
+        raw = "[]"
+        if have("gh"):  # the other open PRs of this repo
+            raw = run(["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", str(OPEN_LIMIT), "--json", "number,title,url,files,headRefName,baseRefName,isCrossRepository"]) or "[]"
+        others = [{"number": p["number"], "title": p["title"], "url": p["url"], "files": [f["path"] for f in p.get("files") or []],
+                   "branch": p.get("headRefName"), "base": p.get("baseRefName"), "fork": bool(p.get("isCrossRepository"))}
+                  for p in json.loads(raw) if p["number"] != number]
     below, above = stacked_on(req.get("base"), others), stacked_above(req.get("branch"), others)
     on_top = {p["number"] for p in above}
     merged, diff = [], None
