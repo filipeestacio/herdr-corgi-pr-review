@@ -17,6 +17,7 @@ if (!existsSync(FIXTURES)) {
 
 const { default: PrReview } = await import("./main.js");
 const { splitPatch, hunksOf, diffRows, hash, mapReview, lineKey, reviewRequest, runsOf } = await import("./pr.js");
+const { parseLink } = await import("./host.js");
 const { langOf } = await import("./syntax.js");
 const { foldOnOpen, resWatch } = await import("./views.js");
 const R = await import("./review.js");
@@ -88,8 +89,8 @@ async function deep(v, at) {
   v.defFile = null; v.worktree = wt;
 }
 
-async function open({ diff, analysis = null, findings = null, ctx = null, pr = 2, title = "feat(events): loan events", trusted = true, impact = null }) {
-  const url = `https://github.com/saefty/corgi-demo/pull/${pr}`, target = { url, repo: "saefty/corgi-demo", number: pr, title, base: "main", head: "feat/events", ...(trusted ? {} : { source: "repo", author: "someone" }) };
+async function open({ diff, analysis = null, findings = null, ctx = null, pr = 2, title = "feat(events): loan events", trusted = true, impact = null, url: link = null, state = null }) {
+  const url = link ?? `https://github.com/saefty/corgi-demo/pull/${pr}`, at = parseLink(url), target = { url, repo: at.repo, number: at.number, title, base: "main", head: "feat/events", ...(state ? { state } : {}), ...(trusted ? {} : { source: "repo", author: "someone" }) };
   S.store.clear(); S.files.clear(); S.props = null;
   S.store.set("review.target", target);
   if (findings) S.files.set(`/h/pr-data/findings/${hash(url)}.json`, findings);
@@ -2334,4 +2335,41 @@ frame("models: the provider's full catalog", () => R.renderModels(cx));
   }
 }
 S.props = null;
+// A GitLab merge request, drawn: its link names the host, so every word that names the change says MR, the way out to
+// the host says where it lives, and its head comes from mrs.py view. The GitHub fixtures above never say MR.
+{
+  const url = "https://gitlab.com/g/sub/p/-/merge_requests/7", sha = "0f1e2d3c4b5a6978", asked = [];
+  const was = { exec: S.exec, spaces: S.spaces };
+  S.exec = async (cmd, args = []) => {
+    if (cmd === "python3" && String(args[0]).endsWith("mrs.py") && args[1] === "view") { asked.push(args[2]); return { code: 0, stdout: JSON.stringify({ number: 7, title: "feat(events): loan events", url, headRefName: "feat/events", headRefOid: sha, baseRefName: "main", state: "open" }), stderr: "" }; }
+    return { code: 1, stdout: "", stderr: "stub" };
+  };
+  try {
+    const v = await open({ diff: fx("pr2.diff"), analysis: fx("analysis.json"), findings: fx("findings.json"), url, state: "open" });
+    // The bar: this host's own word for the change, short in the badge and long in its tooltip. The bar is its own copy.
+    S.props = { part: "bar" }; S.texts = new Set(); S.tips = new Map();
+    const bar = new PrReview(); bar.init({}, base); bar.render(base);
+    assert.ok(S.texts.has("MR open"), "the bar badge reads MR open");
+    assert.equal(S.tips.get("rv-bar-state"), "The merge request's state on the host", "and its tooltip names a merge request");
+    // A finding's fix says it too, where the prompt names the change and the branch it goes to.
+    const one = v.findings().find((x) => v.fstatus(x) === "open") ?? v.findings()[0];
+    assert.ok(one, "a finding to fix");
+    v.command(`fix-finding:${one.id}`, cx); await settle();
+    v.command("fix-target:main", cx);
+    assert.match(v.sendText.value(), /push it to the branch this MR merges from/, "a fix of a finding says MR where it names the change");
+    v.sendP = null; S.texts = null; S.tips = null;
+    // The head: mrs.py view answered for this merge request, and gh was not asked at all.
+    assert.equal(await v.headOf(url), sha, "the head is the one mrs.py view gave");
+    assert.deepEqual(asked, [url], "asked once, with mrs.py view and this merge request's link");
+    // The panel's way out: Open ↗ names the merge request and the host it lives on.
+    S.props = {}; S.spaces = [{ id: "s1", active: true, folder: "/repo", tabs: [] }]; S.texts = new Set(); S.tips = new Map();
+    S.store.set("pr.selected", { all: url }); S.store.set("pr.picked", { [url]: v.prSel });
+    const p = new PrReview(); p.init({}, cx); await settle();
+    frame("the panel with a merge request chosen", () => p.render(cx));
+    assert.ok(S.texts.has("Open ↗"), "the panel has its way out to the host");
+    assert.equal(S.tips.get("pr-web"), "Open this MR on gitlab.com", "and its tooltip names the merge request and where it lives");
+  } finally {
+    S.exec = was.exec; S.spaces = was.spaces; S.props = null; S.texts = null; S.tips = null;
+  }
+}
 console.log(`smoke ok: ${shown} frames`);
