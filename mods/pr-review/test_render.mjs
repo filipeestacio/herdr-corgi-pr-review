@@ -5,6 +5,23 @@
 import assert from "node:assert/strict";
 import { S, cx, ok } from "./render_stub.mjs";
 
+const { nodeGlyph, archView } = await import("./stack.js");
+const { archLayout } = await import("./arch.js");
+
+// A card's type can be a name Object's prototype also carries (the language server's SymbolKind 9 is "constructor"):
+// the glyph lookup must fall back to "◇", not hand child() the inherited constructor function (the Architecture
+// page's Impact picture threw on such a card).
+{
+  assert.equal(nodeGlyph("constructor"), "◇", "a prototype's name is not a type glyph");
+  assert.equal(nodeGlyph("external"), "⇢", "a real type keeps its glyph");
+  assert.equal(nodeGlyph(undefined), "◇", "no type: the plain shape");
+  const L = archLayout({ groups: [{ id: "g" }], nodes: [{ id: "a", group: "g", label: "A", type: "constructor" }], edges: [] });
+  S.texts = new Set();
+  ok("a card whose type is a prototype name draws the fallback glyph", () => { archView(L, S.theme, "rv-test", null, null, {}); });
+  assert.ok(S.texts.has("◇"), "the card carries the fallback glyph");
+  S.texts = null;
+}
+
 const { default: PrReview } = await import("./main.js");
 const { splitPatch, hunksOf, diffRows, stepKey } = await import("./pr.js");
 const { foldOnOpen } = await import("./views.js");

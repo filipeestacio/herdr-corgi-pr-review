@@ -16,7 +16,7 @@ if (!existsSync(FIXTURES)) {
 }
 
 const { default: PrReview } = await import("./main.js");
-const { splitPatch, hunksOf, diffRows, hash, mapReview, lineKey, reviewRequest, runsOf } = await import("./pr.js");
+const { splitPatch, hunksOf, diffRows, hash, mapReview, lineKey, reviewRequest, runsOf, VERDICT_KEYS } = await import("./pr.js");
 const { parseLink } = await import("./host.js");
 const { langOf } = await import("./syntax.js");
 const { foldOnOpen, resWatch } = await import("./views.js");
@@ -1281,6 +1281,38 @@ await tour(await open({ ...PR2 }), "PR #2 with nothing yet");
   assert.ok(back.includes("1 unresolved finding · 1 in the PR to verify") && back.includes("Request changes:"), "one unresolved, one waiting on a check, and the action follows the one");
   assert.deepEqual(v.mergeRows().map((r) => [r.kind, r.title]), [["finding", "Reminder mailed twice"], ["in_pr", "1 fix in the PR, not verified yet"]], "the one back is an unresolved finding; the other is still a fix in the PR");
   assert.match(v.blockersNow().find((x) => x.kind === "finding").why, /unresolved high finding/, "an unresolved high finding keeps its word");
+}
+// The shape MR 1521 had: a security cause speaks and the PR carries a fix no check has read. The Overview drew the
+// verdict's in_pr part through go["in_pr"], which did not exist, and the frame threw. It now draws the part with its
+// click; an unknown key draws with no click and no tooltip; and every key verdictParts can emit has a go entry.
+{
+  const doc = JSON.parse(fx("findings-s.json")), v = await open({ ...PR2, analysis: fx("analysis-s.json"), findings: JSON.stringify(doc) });
+  const f0 = v.findings()[0]; // the merged finding's own id, which is what a report is keyed by
+  v.find = { ...v.find, reports: { ...v.find.reports, [f0.id]: { id: f0.id, status: "fixed", commit: "c1", note: "done" } } };
+  v.landed = { head: v.headNow(), map: { c1: "in" } };
+  const parts = v.verdictNow();
+  assert.ok(parts.some((p) => p.key === "security") && parts.some((p) => p.key === "in_pr"), `a security cause and a fix in the PR, both in the verdict: ${parts.map((p) => p.key)}`);
+  v.command("page:overview", cx);
+  S.ids = new Set(); S.texts = new Set(); S.clicks.clear();
+  draw(v, "the Overview, a security cause and a fix in the PR");
+  const ids = S.ids, texts = [...S.texts];
+  assert.ok(ids.has("rv-vd-security") && ids.has("rv-vd-in_pr"), "the in_pr part is drawn beside the security cause");
+  assert.ok(texts.includes(`${v.counts().in_pr} in the PR to verify`), `and says the verdict's words: ${texts.filter((x) => /in the PR to verify/.test(x))}`);
+  click("rv-vd-in_pr", "the in_pr part");
+  assert.equal(v.tab, "findings", "its click opens the Findings tab");
+  // The guard: every key verdictParts can emit has an entry in the Overview's go map (and the Resilience part too).
+  const go = v.verdictGo();
+  for (const k of VERDICT_KEYS) assert.ok(Object.prototype.hasOwnProperty.call(go, k), `the Overview has a go entry for the verdict part ${k}`);
+  assert.ok(Object.prototype.hasOwnProperty.call(go, "resilience"), "and for the Resilience run's own part");
+  // A part with a key the map does not know draws with no click and no tooltip, instead of failing the frame.
+  v.verdictNow = () => [{ key: "mystery", text: "something new", short: "new", tone: "plain" }];
+  v.command("page:overview", cx);
+  S.ids = new Set(); S.tips = new Map(); S.clicks.clear();
+  draw(v, "the Overview, a verdict part with an unknown key");
+  assert.ok(S.ids.has("rv-vd-mystery"), "the unknown part is drawn");
+  assert.ok(!S.clicks.has("rv-vd-mystery"), "with no click");
+  assert.equal(S.tips.get("rv-vd-mystery"), "", "and no tooltip");
+  S.ids = S.tips = S.texts = null;
 }
 // The Findings tab's six groups, in the order of pr.js FINDING_GROUPS and with the empty ones left out: where a fix is
 // comes from git (landed: in | patch | out), and the status only settles what git cannot see (a dismissal, a check).

@@ -4409,8 +4409,9 @@ export const ReviewMode = {
   // A part of the verdict (the Overview's line, the bar's excerpt): the security and the resilience part carry their
   // page's sign in place of the bare ⛨ or ↯, and the security part its severity's color.
   verdictSign(t, p, text) {
-    const b = SIGN_PAGE[p.key] ? this.pageBadges()[SIGN_PAGE[p.key]] : null;
-    return b ? h_flex().gap(4).items_center().child(signEl(div, t, b, PAGE_GLYPH[p.key])).child(div().when(p.key === "security", (e) => e.text_color(t[b.color] ?? t.ansi1)).child(String(text).replace(/^[⛨↯] /, ""))) : div().child(text);
+    // Only a key that SIGN_PAGE carries has a page's sign: a name from Object's prototype ("constructor") is not one.
+    const page = Object.prototype.hasOwnProperty.call(SIGN_PAGE, p.key) ? SIGN_PAGE[p.key] : null, b = page ? this.pageBadges()[page] : null;
+    return b ? h_flex().gap(4).items_center().child(signEl(div, t, b, PAGE_GLYPH[page])).child(div().when(p.key === "security", (e) => e.text_color(t[b.color] ?? t.ansi1)).child(String(text).replace(/^[⛨↯] /, ""))) : div().child(text);
   },
 
   // The Analysis tab's label: its layers, and "⛨ n" while security findings are unresolved (the one security signal
@@ -4543,17 +4544,28 @@ export const ReviewMode = {
   // wide enough, else one under the other: on the left the decision (asksPane: Security, the criteria, what is not in
   // the task, the other findings), on the right the understanding (doesPane: what the PR does, new parts, repo rules,
   // related PRs). It returns its parts by name ([[name, element]]: top, main) for pageView.
-  overviewPage(t) {
-    const pr = this.prSel ?? {}, ai = this.ai, fc = this.counts(), list = this.taskNow(), verdict = this.verdictNow(), rows = this.mergeRows(), ctx = this.ctx;
-    const dot = () => div().flex_none().text_color(t.dim).child("·");
-    const go = { security: [(_e, cx) => { this.page = "blast"; cx.notify(); }, "Unresolved security causes: click for the Security page"],
+  // Where a click on each part of the Overview's verdict goes: the key verdictParts emits (pr.js VERDICT_KEYS, and the
+  // Resilience run's own part added by verdictNow) → [click handler or null, tooltip]. A key with no entry here draws
+  // with no click and no tooltip, never a failed frame; test_smoke checks that every key has one.
+  verdictGo() {
+    return { security: [(_e, cx) => { this.page = "blast"; cx.notify(); }, "Unresolved security causes: click for the Security page"],
       criteria: [(_e, cx) => { (this.askOpen ??= new Set()).add("crit"); cx.notify(); }, "How many of the task's criteria this PR meets: click to show them"],
       findings: [(_e, cx) => { this.tab = "findings"; cx.notify(); }, "Unresolved findings: click for the Findings tab"],
+      in_pr: [(_e, cx) => { this.tab = "findings"; cx.notify(); }, "Fixes the PR carries that no check has read: click for the Findings tab"],
       checks: [(_e, cx) => this.pagePart("checks", cx), "Repo rules or CI checks that failed: click for the list"],
       verify: [(_e, cx) => { this.tab = "findings"; cx.notify(); }, "Fixes sent before the last push, not verified on the new head: click for the Findings tab"],
       resilience: [(_e, cx) => { this.tab = "steps"; this.page = "res"; cx.notify(); }, `Ways a failure spreads that block the merge: ${[...new Set((this.resNow()?.paths ?? []).filter((p) => p.blocker).map((p) => p.blocker.reason ?? p.blocker.why))].join("; ")}. Click for the Resilience page`] };
-    const part = (p) => div().id(`rv-vd-${p.key}`).tooltip(go[p.key][1]).text_color(p.tone === "security" ? t.ansi1 : t.foreground)
-      .when(Boolean(go[p.key][0]), (e) => e.cursor_pointer().hover((s) => s.underline()).on_click(go[p.key][0])).child(this.verdictSign(t, p, p.text));
+  },
+
+  overviewPage(t) {
+    const pr = this.prSel ?? {}, ai = this.ai, fc = this.counts(), list = this.taskNow(), verdict = this.verdictNow(), rows = this.mergeRows(), ctx = this.ctx;
+    const dot = () => div().flex_none().text_color(t.dim).child("·");
+    const go = this.verdictGo();
+    const part = (p) => {
+      const g = go[p.key];
+      return div().id(`rv-vd-${p.key}`).tooltip(g?.[1] ?? "").text_color(p.tone === "security" ? t.ansi1 : t.foreground)
+        .when(Boolean(g?.[0]), (e) => e.cursor_pointer().hover((s) => s.underline()).on_click(g[0])).child(this.verdictSign(t, p, p.text));
+    };
     // The stack: the base this PR builds on, and the PRs that build on this one (related.py stacked_above).
     const action = verdictAction(rows), above = ctx?.stacked_above ?? [];
     // The window's top bar says the PR's state and, once it knows the stack, "Stack: #1 → #2": this line only says
