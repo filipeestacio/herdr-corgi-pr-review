@@ -2426,6 +2426,7 @@ S.props = null;
     assert.equal(one.head, v.worktree?.head ?? v.head ?? null, "and the head it read");
     assert.match(String(one.stack), /a layer drew nothing/, "its stack is there, so the failure names itself");
     assert.ok(Date.parse(one.at) > 0, "and when it was drawn");
+    assert.deepEqual([one.part, one.props], ["review", '{"part":"review"}'], "and the copy that drew it, with its own props");
     // The same failure drawn again: one line, not one per frame.
     assert.throws(drawAlone, /a layer drew nothing/);
     await settle(); assert.equal(lines().length, 1, "the same frame twice writes once");
@@ -2438,6 +2439,26 @@ S.props = null;
     const got = lines();
     assert.equal(got.length, 50, "at most 50 lines");
     assert.deepEqual([got[0].error, got.at(-1).error], ["Error: failure 10", "Error: failure 59"], "the newest 50, the oldest dropped");
+    // A copy that is not the review is guarded too, and its line names it.
+    S.props = { part: "bar", headless: true };
+    const bar = new PrReview(); bar.init({}, cx);
+    bar.renderBar = () => { throw new Error("the bar drew nothing"); };
+    assert.throws(() => bar.render(cx), /the bar drew nothing/, "a bar that throws still throws to Herdr");
+    await settle();
+    const b1 = lines().at(-1);
+    assert.deepEqual([b1.part, b1.props, b1.error], ["bar", '{"part":"bar","headless":true}', "Error: the bar drew nothing"], "the bar's line names the bar and its props");
+    // The same failure of the same copy again: still one line.
+    assert.throws(() => bar.render(cx), /the bar drew nothing/);
+    await settle(); assert.equal(lines().length, 50, "the bar's frame twice writes once");
+    // The same message from another copy is another failure: the copy is compared, not only the message.
+    S.props = null; const before = lines().at(-1);
+    v.stepsPane = () => { throw new Error("the bar drew nothing"); };
+    assert.throws(drawAlone, /the bar drew nothing/);
+    await settle();
+    const after = lines().at(-1);
+    assert.equal(after.error, before.error, "the same message");
+    assert.deepEqual([after.part, before.part], ["review", "bar"], "from another copy: its own line");
+    assert.equal(lines().length, 50, "and the cap still holds");
   } finally { S.writes = was; S.files.delete(file); v.stepsPane = R.stepsPane; }
 }
 console.log(`smoke ok: ${shown} frames`);
