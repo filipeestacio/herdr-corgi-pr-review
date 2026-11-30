@@ -145,16 +145,18 @@ const wtList = (prs) => ({ at: Date.now(), view: viewKey(), run: [["pr-review.wa
 
 // Herdr says one sentence for a frame that threw ("This view could not be re-rendered; showing the last version that
 // worked") and `herdr-app status` reports files and mods, never frames: the review keeps its own exceptions in
-// pr-data/render-errors.jsonl, one JSON line per distinct failure ({at, url, head, tab, page, step, error, stack}), so
-// the frame that broke names itself later. A log that cannot be written is not a second failure: every step is guarded,
-// the newest 50 lines are kept, and a failure that repeats the last line is not written again (a broken frame is drawn
-// on every change, and each one throws).
+// pr-data/render-errors.jsonl, one JSON line per distinct failure ({at, url, head, tab, page, step, part, props, error,
+// stack}), so the frame that broke names itself later: part is the copy that drew it (panel for the main copy), props
+// its own props cut to 200 chars. A log that cannot be written is not a second failure: every step is guarded, the
+// newest 50 lines are kept, and a failure that repeats the last line is not written again (a broken frame is drawn on
+// every change, and each one throws).
 const RENDER_LOG = "pr-data/render-errors.jsonl", RENDER_KEEP = 50;
 const parsedLine = (text) => { try { return JSON.parse(text); } catch { return null; } };
-// The same failure: the message and where the frame was drawing. Its stack is not compared (its last frame is the caller's
-// line: in Herdr one place calls every render, so a repeat of a failure is that line again), and the time is not either.
+// The same failure: the copy, the message and where the frame was drawing. Its stack is not compared (its last frame is
+// the caller's line: in Herdr one place calls every render, so a repeat of a failure is that line again), and the time is
+// not either. Its props are not compared: one copy repeats its own failure.
 const sameRenderError = (a, b) => Boolean(a) && a.error === b.error && a.url === b.url && a.head === b.head
-  && a.tab === b.tab && a.page === b.page && a.step === b.step;
+  && a.tab === b.tab && a.page === b.page && a.step === b.step && a.part === b.part;
 async function appendRenderError(line) {
   try {
     const file = `${appHome()}/${RENDER_LOG}`;
@@ -1701,264 +1703,278 @@ export default class PrReview extends View {
 
   // A frame that throws is Herdr's banner and its last good frame, and nothing else says why: this is the why. The render
   // is synchronous, so the line is written in a task; a field that is not there is null, and nothing here throws: the
-  // exception on its way to Herdr is the failure to report, not this.
+  // exception on its way to Herdr is the failure to report, not this. part names the copy that drew it (panel: the main
+  // copy), props carries that copy's own props, cut to 200 chars: a bar and a popup can fail on the same message.
   recordRenderError(e, cx) {
     try {
+      let propsText = null;
+      try { const json = JSON.stringify(props() ?? null); propsText = json == null ? null : json.slice(0, 200); } catch { /* props that cannot be read are null */ }
       const line = { at: new Date().toISOString(), url: this.prSel?.url ?? null, head: this.worktree?.head ?? this.head ?? null,
-        tab: this.tab ?? null, page: this.page ?? null, step: Number.isInteger(this.cur) ? this.cur : null, error: String(e), stack: e?.stack ?? null };
+        tab: this.tab ?? null, page: this.page ?? null, step: Number.isInteger(this.cur) ? this.cur : null,
+        part: this.part ?? "panel", props: propsText, error: String(e), stack: e?.stack ?? null };
       cx.spawn(() => appendRenderError(line));
     } catch { /* nothing to record it with: Herdr's banner is unchanged */ }
   }
 
+  // Every part's frame is guarded alike: a copy that throws before its own part is drawn (the bar, a popup, the mini,
+  // the panel) records its failure too. The guard is here, not around one branch, so no copy's frame is missed.
   render(cx) {
-    this.stillListening(cx);
-    if (this.announces && !shared("goto.handlers.review") && !this.announceQueued) {
-      this.announceQueued = true;
-      cx.timer.after(0, () => { this.announceQueued = false; this.publishGoto(); });
-    }
-    // The small copies read Herdr's live data for the big ones (live.js). A terminal the review shows the state of
-    // changed: one shared write makes the review draw.
-    if ((this.part === "mini" || this.part === "bar") && feed() && !this.liveQueued) { this.liveQueued = true; cx.timer.after(0, () => { this.liveQueued = false; setShared("review.watched", Date.now()); }); }
-    if (this.part === "bar") return this.renderBar(cx);
-    if (this.part === "reviews") return renderReviews();
-    if (this.part === "agentbar") return renderAgentBar();
-    if (this.part === "keys") return renderKeys();
-    if (this.part === "cmenu") return renderCardMenu();
-    if (this.part === "models") return renderModels(cx);
-    if (this.part === "mini") {
-      // The view shows other contexts than the list for the Worktrees mod was made for, and no panel is there to
-      // write it anew: an empty list as of now, so no PR of the other setup stays up as if it were current.
-      const wl = shared("worktrees.prs.review");
-      if (wl?.prs?.length && wl.view !== viewKey() && !this.wtQueued) {
-        this.wtQueued = true;
-        cx.timer.after(0, () => { this.wtQueued = false; const now = shared("worktrees.prs.review"); if (now?.prs?.length && now.view !== viewKey()) setShared("worktrees.prs.review", wtList([])); });
+    try {
+      this.stillListening(cx);
+      if (this.announces && !shared("goto.handlers.review") && !this.announceQueued) {
+        this.announceQueued = true;
+        cx.timer.after(0, () => { this.announceQueued = false; this.publishGoto(); });
       }
-      // Go to hands PRs over through "pr.goto"; with the PR panel hidden nothing else takes it, and the mini part is in
-      // the main layout: resume a review in progress, else open the PR in the review layout.
-      const g = shared("pr.goto");
-      if (g?.url && !this.gotoQueued) {
-        this.gotoQueued = true;
-        cx.timer.after(0, () => {
-          this.gotoQueued = false;
-          const h = shared("pr.goto"), r = h?.url && (shared("review.open") ?? []).find((x) => x.url === h.url), ref = h?.url && !r ? parsePrRef(h.url) : null;
-          if (!r && !ref) return;
-          setShared("pr.goto", null);
-          this.toReview(r ? r.target ?? r : { url: ref.url, repo: ref.repo, number: Number(ref.number), source: "open" });
-        });
+      // The small copies read Herdr's live data for the big ones (live.js). A terminal the review shows the state of
+      // changed: one shared write makes the review draw.
+      if ((this.part === "mini" || this.part === "bar") && feed() && !this.liveQueued) { this.liveQueued = true; cx.timer.after(0, () => { this.liveQueued = false; setShared("review.watched", Date.now()); }); }
+      if (this.part === "bar") return this.renderBar(cx);
+      if (this.part === "reviews") return renderReviews();
+      if (this.part === "agentbar") return renderAgentBar();
+      if (this.part === "keys") return renderKeys();
+      if (this.part === "cmenu") return renderCardMenu();
+      if (this.part === "models") return renderModels(cx);
+      if (this.part === "mini") {
+        // The view shows other contexts than the list for the Worktrees mod was made for, and no panel is there to
+        // write it anew: an empty list as of now, so no PR of the other setup stays up as if it were current.
+        const wl = shared("worktrees.prs.review");
+        if (wl?.prs?.length && wl.view !== viewKey() && !this.wtQueued) {
+          this.wtQueued = true;
+          cx.timer.after(0, () => { this.wtQueued = false; const now = shared("worktrees.prs.review"); if (now?.prs?.length && now.view !== viewKey()) setShared("worktrees.prs.review", wtList([])); });
+        }
+        // Go to hands PRs over through "pr.goto"; with the PR panel hidden nothing else takes it, and the mini part is in
+        // the main layout: resume a review in progress, else open the PR in the review layout.
+        const g = shared("pr.goto");
+        if (g?.url && !this.gotoQueued) {
+          this.gotoQueued = true;
+          cx.timer.after(0, () => {
+            this.gotoQueued = false;
+            const h = shared("pr.goto"), r = h?.url && (shared("review.open") ?? []).find((x) => x.url === h.url), ref = h?.url && !r ? parsePrRef(h.url) : null;
+            if (!r && !ref) return;
+            setShared("pr.goto", null);
+            this.toReview(r ? r.target ?? r : { url: ref.url, repo: ref.repo, number: Number(ref.number), source: "open" });
+          });
+        }
+        // Another mod's bar draws the entry from shared "review.mini" (PROVIDERS.md) and asks for Resume through
+        // "review.resume" ({at}). Written after this frame and only when it changed: one write re-renders every mod.
+        const mm = JSON.stringify(miniModel(shared("review.minimized"), shared("review.open"), this.miniRun ?? null));
+        if (mm !== JSON.stringify(shared("review.mini") ?? null) && !this.mmQueued) {
+          this.mmQueued = true;
+          cx.timer.after(0, () => { this.mmQueued = false; const now = JSON.stringify(miniModel(shared("review.minimized"), shared("review.open"), this.miniRun ?? null)); if (now !== JSON.stringify(shared("review.mini") ?? null)) setShared("review.mini", JSON.parse(now)); });
+        }
+        if (shared("review.resume") && !this.resumeQueued) {
+          this.resumeQueued = true;
+          cx.timer.after(0, () => { this.resumeQueued = false; if (!shared("review.resume")) return; setShared("review.resume", null); resumeMini(); });
+        }
+        // props headless: the bar draws it; this copy only keeps the jobs above (its block stays at 0 px).
+        if (props()?.headless) return div();
+        // props hideEmpty: "<its block's id>": the row goes to 0 px while nothing is minimized and back when something is
+        // (views.js miniRowPx says why not hidden). One resize per change, after this frame; the next frame's layout has it.
+        const own = props()?.hideEmpty, rowPx = () => { const m = shared("review.minimized"); return miniRowPx(layout(), own, Boolean(m?.target || m?.explore), Number(props()?.height) || 36); };
+        if (own && !this.rowQueued && rowPx() !== null) {
+          this.rowQueued = true;
+          cx.timer.after(0, () => { this.rowQueued = false; const px = rowPx(); if (px !== null) run("layout.resize", { id: own, px }); });
+        }
+        return renderMini(this.miniRun ?? null);
       }
-      // Another mod's bar draws the entry from shared "review.mini" (PROVIDERS.md) and asks for Resume through
-      // "review.resume" ({at}). Written after this frame and only when it changed: one write re-renders every mod.
-      const mm = JSON.stringify(miniModel(shared("review.minimized"), shared("review.open"), this.miniRun ?? null));
-      if (mm !== JSON.stringify(shared("review.mini") ?? null) && !this.mmQueued) {
-        this.mmQueued = true;
-        cx.timer.after(0, () => { this.mmQueued = false; const now = JSON.stringify(miniModel(shared("review.minimized"), shared("review.open"), this.miniRun ?? null)); if (now !== JSON.stringify(shared("review.mini") ?? null)) setShared("review.mini", JSON.parse(now)); });
+      if (this.part === "review") {
+        // Go to hands PRs over through "pr.goto"; the panel isn't mounted while the review layout shows, so take it here.
+        if (shared("pr.goto")?.url && !this.gotoQueued) { this.gotoQueued = true; cx.timer.after(0, (cx) => { this.gotoQueued = false; this.takeGoto(cx); }); }
+        // The panel's "Finish your review" hands over through "pr.finish" ({url, at}): once that PR's comments are
+        // loaded here, the popover opens (the "finish" command, a toggle). A stale or foreign one is dropped.
+        const fin = shared("pr.finish");
+        if (fin && !this.finishQueued && (this.reviewKey === fin.url || Date.now() - fin.at > 60000)) {
+          this.finishQueued = true;
+          cx.timer.after(0, (cx) => { this.finishQueued = false; setShared("pr.finish", null); if (this.reviewKey === fin.url && !this.finishOpen) { this.command("finish", cx); cx.notify(); } });
+        }
+        // drawing: still set from the frame before when Herdr stopped that one before its end (not even a finally runs then).
+        this.frameCut(Boolean(this.drawing));
+        this.drawing = true;
+        const el = this.renderReview(cx); // its exception is the whole frame's: render's catch keeps it
+        layoutPump(cx); // the pictures laid out in this frame: the search for their better layout after it (stack.js), a timer only when one was
+        return el;
       }
-      if (shared("review.resume") && !this.resumeQueued) {
-        this.resumeQueued = true;
-        cx.timer.after(0, () => { this.resumeQueued = false; if (!shared("review.resume")) return; setShared("review.resume", null); resumeMini(); });
-      }
-      // props headless: the bar draws it; this copy only keeps the jobs above (its block stays at 0 px).
-      if (props()?.headless) return div();
-      // props hideEmpty: "<its block's id>": the row goes to 0 px while nothing is minimized and back when something is
-      // (views.js miniRowPx says why not hidden). One resize per change, after this frame; the next frame's layout has it.
-      const own = props()?.hideEmpty, rowPx = () => { const m = shared("review.minimized"); return miniRowPx(layout(), own, Boolean(m?.target || m?.explore), Number(props()?.height) || 36); };
-      if (own && !this.rowQueued && rowPx() !== null) {
-        this.rowQueued = true;
-        cx.timer.after(0, () => { this.rowQueued = false; const px = rowPx(); if (px !== null) run("layout.resize", { id: own, px }); });
-      }
-      return renderMini(this.miniRun ?? null);
-    }
-    if (this.part === "review") {
-      // Go to hands PRs over through "pr.goto"; the panel isn't mounted while the review layout shows, so take it here.
+      if (this.view === "walk" && this.walkModel && walkModel() !== this.walkModel && !this.walkBusy) this.openWalk(cx, false); // picker changed: that model's cache
+      // Go to: a handed-over PR (outside render), and the reviews-in-progress items when that list changes.
       if (shared("pr.goto")?.url && !this.gotoQueued) { this.gotoQueued = true; cx.timer.after(0, (cx) => { this.gotoQueued = false; this.takeGoto(cx); }); }
-      // The panel's "Finish your review" hands over through "pr.finish" ({url, at}): once that PR's comments are
-      // loaded here, the popover opens (the "finish" command, a toggle). A stale or foreign one is dropped.
-      const fin = shared("pr.finish");
-      if (fin && !this.finishQueued && (this.reviewKey === fin.url || Date.now() - fin.at > 60000)) {
-        this.finishQueued = true;
-        cx.timer.after(0, (cx) => { this.finishQueued = false; setShared("pr.finish", null); if (this.reviewKey === fin.url && !this.finishOpen) { this.command("finish", cx); cx.notify(); } });
+      // shared() hands out a new object each time: compared by what the items are made of (views.js openSig), not by identity.
+      if (openSig(shared("review.open")) !== this.gotoSig) { this.gotoSig = openSig(shared("review.open")); cx.timer.after(0, () => this.publishGoto()); }
+      // Worktrees came (or went), or the view shows other contexts: its list again (written only when it differs).
+      if (wtKey() !== this.wtKey) cx.timer.after(0, () => this.wtCheck());
+      // A PR asked for by a click elsewhere (wantPick), also one from before this panel was there.
+      if (shared("pr.pick") && !this.pickQueued) { this.pickQueued = true; cx.timer.after(0, (cx) => { this.pickQueued = false; this.takePick(cx); }); }
+      if (this.spaceSeen !== undefined && location().space !== this.spaceSeen) { this.spaceSeen = location().space; cx.timer.after(0, (cx) => this.onSpace(cx)); }
+      if (!this.scanQueued && this.scanDue()) { this.scanQueued = true; cx.timer.after(0, (cx) => { this.scanQueued = false; this.scanIfDue(cx); }); }
+      // The selection is never dropped here: a PR the view hides gets a banner instead.
+      // refresh() notifies, which render may not: queue it once, right after this render.
+      // Only for what is shown: behind the list nothing is diffed (a focus change or a file written there costs nothing).
+      if (!this.refreshQueued && visible() && (this.prSel ? !this.picking : this.showsBranch()) && (this.key() !== this.context || (!this.prSel && this.root && this.dirty.has(this.root)))) {
+        this.refreshQueued = true;
+        cx.timer.after(0, (cx) => { this.refreshQueued = false; const same = this.key() === this.context; this.refresh(cx, same, same); });
       }
-      // drawing: still set from the frame before when Herdr stopped that one before its end (not even a finally runs then).
-      this.frameCut(Boolean(this.drawing));
-      this.drawing = true;
+      const t = theme();
+      const add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
+      const named = this.pr ?? this.prSel, title = named ? `#${named.number} ${named.title ?? ""}` : this.base ? `vs ${this.base}` : "PR";
+      const anchor = this.anchor();
+      const where = this.open ? `${this.open.split("/").pop()}${anchor?.start !== undefined ? " " + uiLine(anchor) : ""}` : "whole diff";
+      const canSend = Boolean((this.root || this.pr) && !this.sending);
+      // Comments of the open file under their last line; the rest (whole file, line gone) above the diff.
+      const mine = this.comments.filter((c) => c.file === this.open), at = new Map(), loose = [];
+      for (const c of mine) { const i = anchorRow(this.rows, c); if (i < 0) loose.push(c); else at.set(i, [...(at.get(i) ?? []), c]); }
+      // Syntax colours outside render, a slice at a time (a big file takes longer than Herdr's ~50 ms per slice); the
+      // rows show plain until their file is done.
+      // New rows (the file changed on disk): until they are coloured, a row whose text stayed keeps its colours.
+      if (this.hl?.rows !== this.rows) {
+        const old = this.hl?.spans && this.hl.file === this.open ? this.hl : null;
+        this.hl = { rows: this.rows, file: this.open, job: highlightJob(this.rows, langOf(this.open ?? "", this.rows.first)), spans: null, kept: old && this.rows.map((r, i) => (old.rows[i]?.text === r.text ? old.spans[i] : null)) };
+        this.highlightMore(cx, this.hl);
+      } else if (!this.hl.spans && Date.now() - this.hl.at > HL_STALE) this.hl.spans = this.rows.map((_r, i) => this.hl.kept?.[i] ?? []); // its slice never came back
+      this.spans = this.hl.spans ?? this.hl.kept;
+      const diffId = `pr-diff-${this.uid}`;
+      const state = this.view === "setup" ? "setup" : panelState({ chosen: this.prSel ?? (this.branchPicked || this.restoring), picking: this.picking });
+      const tab = bodyTab(this.view), chosen = this.prSel ? `#${this.prSel.number}` : "branch";
+      if (state === "picking" && !this.srcAsked) { this.srcAsked = true; cx.timer.after(0, (cx) => this.loadSource(cx)); } // the list, once, after this render
+      const back = (_e, cx) => { this.picking = true; this.loadSource(cx); cx.notify(); };
+      const resume = this.pr?.url ? (shared("review.open") ?? []).find((r) => r.url === this.pr.url) : null; // this PR's review in progress
+      // The header: picking shows the list's title (and the way back to the chosen PR); a chosen PR its title and actions.
+      const header = state === "selected"
+        ? h_flex().min_h(42).flex_none().flex_wrap().justify_end().pl(8).pr(10).py(5).gap(6).items_center().border_b(1).border_color(t.border) // narrow: the buttons wrap under the title
+          .child(div().id(`pr-back-${this.uid}`).flex_none().w(26).h(26).flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("All PRs").on_click(back).child("←"))
+          .child(div().id(`pr-title-${this.uid}`).tooltip(title).flex_1().min_w(150).max_h(36).overflow_hidden().whitespace_normal().line_height(1.35).font_semibold().child(title)) // two lines, then cut
+          .child(pill(`pr-reload-${this.uid}`, t, this.loading && !this.quietLoad ? "…" : "↻", (_e, cx) => { if (this.prSel) this.heads.delete(this.prSel.url); this.refresh(cx, true); }, false, "Reload this PR's diff and details", "Reload PR"))
+          .children(editorLink(this, t, `hd-${this.uid}`, { root: this.checkoutRoot(), foreign: this.editorForeign() }, cx)) // the PR's checkout (a trusted PR), or the branch's repo
+          .when(Boolean(named?.url), (e) => e.child(pill("pr-web", t, "Open ↗", () => openUrl(named.url), false, openTip(named.url))))
+          // The way into the review is the header's one filled button; Resume once this PR's review was started.
+          .when(Boolean(this.pr?.url), (e) => e.child(div().id(`pr-rv-${this.uid}`).tooltip(resume ? "Continue this review where you left it" : "Open this PR in the review layout").flex_none().px(12).h(26).flex().items_center().rounded(6)
+            .text_size(TYPE.small).font_semibold().bg(t.solid).text_color(t.solid_foreground).cursor_pointer().on_click(() => this.toReview(resume?.target ?? this.prSel ?? this.branchTarget())).child(resume ? "Resume" : "Review")))
+        : h_flex().min_h(42).flex_none().flex_wrap().justify_end().px(14).py(5).gap(8).items_center().border_b(1).border_color(t.border)
+          .child(div().flex_1().min_w(110).truncate().font_semibold().child(state === "setup" ? "Setup" : "Pull requests"))
+          .when(state === "picking", (e) => e.child(pill(`pr-explore-${this.uid}`, t, "Explore…", () => startExplore(location().cwd ?? null), false, "Explore a topic: ask about something in this repo's code, in the review layout"))
+            .child(pill(`pr-setup-${this.uid}`, t, "Setup", (_e, cx) => { this.picking = false; this.view = "setup"; runSetup(this, cx, false); cx.notify(); }, false, "Check which programs this mod needs are installed"))
+            .child(pill(`pr-cleanup-${this.uid}`, t, "Clean up…", () => run("pr-review.cleanup"), false, "List the clones this mod made that can go, and clean them up")))
+          .when(state === "picking" && Boolean(this.prSel ?? this.branchPicked), (e) => e.child(pill(`pr-pick-done-${this.uid}`, t, `Back to ${chosen} →`, (_e, cx) => { this.picking = false; cx.notify(); }, false, this.prSel ? `Return to PR ${chosen}` : "Return to the current branch's diff")));
+      // The selected PR's tabs: Diff | Walkthrough, its size; a branch diff also offers its files as they are now.
+      const seg = (k, label, click) => div().id(`pr-tab-${k}-${this.uid}`).px(10).h(22).flex().items_center().rounded(5).cursor_pointer().text_size(TYPE.small).tooltip(k === "diff" ? "Changed files and the diff; click a line to comment" : "The review's AI analysis in reading order, if you ran it")
+        .bg(tab === k ? t.selected : t.chrome).text_color(tab === k ? t.foreground : t.muted).on_click(click).child(label);
+      const tabs = h_flex().flex_none().flex_wrap().px(10).py(6).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(h_flex().flex_none().p(2).gap(2).rounded(7).border_1().border_color(t.border)
+          .child(seg("diff", "Diff", (_e, cx) => { this.view = "diff"; cx.notify(); }))
+          .child(seg("walk", "Walkthrough", (_e, cx) => this.openWalk(cx, false))))
+        .child(h_flex().flex_1().gap(6).items_center().text_size(TYPE.panel).when(!this.files.length, (e) => e.invisible()).child(div().id(`pr-add-${this.uid}`).tooltip("Lines added in this diff").text_color(t.ansi2).child(`+${add}`)).child(div().id(`pr-del-${this.uid}`).tooltip("Lines removed in this diff").text_color(t.ansi1).child(`−${del}`))
+          // What the review knows of this PR (loadMarks): its risk mark and how many findings are unresolved.
+          .children(named?.url ? this.riskChips(t, named.url, `pr-sel-${this.uid}`) : [])
+          // The count is the review's own (its registry entry: findingCounts over the groups), so both places agree: what
+          // still needs work, then the fixes the PR carries that wait on a check.
+          .when(Boolean(findingsShort(resume?.progress)), (e) => e.child(div().id(`pr-sel-n-${this.uid}`).tooltip("The findings of this PR's review, as its Findings tab counts them: what still needs work, then what waits on a check in the PR. Resume shows them.")
+            .text_color(t.muted).child(findingsShort(resume.progress)))))
+        .when(tab === "diff" && this.files.length > 0, (e) => e.child(pill(`pr-wrap-${this.uid}`, t, shared("review.wrap") === true ? "Wrap on" : "Wrap off", () => setShared("review.wrap", shared("review.wrap") !== true), false,
+          "Long lines wrap, or are cut at the panel's edge. The review's Line wrap switch is the same setting.")))
+        .when(tab === "diff" && Boolean(this.open && !this.patch), (e) => e
+          .child(pill(`mode-${this.uid}`, t, this.mode === "file" ? "Diff view" : "File view", (_e, cx) => this.setMode(this.mode === "file" ? "diff" : "file", cx), false, "Switch between the diff and the whole file")));
+      // The open file at the picked line, in the person's editor: for a branch, and for a PR whose checkout the review
+      // made. It stands at the file's name in the list (the open file's row), its ▾ at the link.
+      const fileLink = () => editorLink(this, t, `file-${this.uid}`, { root: this.checkoutRoot(), file: this.open, line: (this.sel !== null && this.rows[this.sel]?.number) || this.rows.find((r) => r.number)?.number || null, foreign: this.editorForeign(), where: this.prSel ? "in the checkout of this PR" : "in this checkout" }, cx);
+      // Picking: reviews in progress and the sources' list in one scroll, so nothing stacks over anything.
+      // The bodies are built only when they are shown (pickBody, files, diffBody are asked for below): a frame with a
+      // PR chosen built the whole list of PRs before, and one with the list shown every file and diff line.
+      const pickId = `pr-pick-${this.uid}`;
+      const pickBody = () => div().flex_1().min_h(0).relative()
+        .child(v_flex().id(pickId).absolute().inset_0().overflow_y_scroll()
+          .when((({ shown, left }) => shown.length + left.length > 0 || Boolean(this.undo))(this.panelProgress()), (e) => e.child(this.openReviews(t)))
+          .child(this.picker(t)))
+        .child(Scrollbar.vertical(pickId).absolute().inset_0());
+      // The composer: under the selected lines, at the top for the whole file, or in place of the comment being edited.
+      const lo = Math.min(this.sel ?? -1, this.selEnd ?? this.sel ?? -1), hi = Math.max(this.sel ?? -1, this.selEnd ?? this.sel ?? -1);
+      const composeAt = this.editing || this.mode === "file" ? null : this.askTop ? "top" : this.sel !== null ? hi : null;
+      const diffLines = () => {
+        const list = this.diffItems({ composeAt, at, loose, lo });
+        // A line to bring into view (j/k, a file just opened, a context come back to): asked of the list once it is
+        // drawn with its items.
+        if (this.scrollRow !== null && this.scrollRow !== undefined && list.items.length) {
+          if (this.scrollRow === "top") this.diffList.scroll_to_item(0, "top"); else this.diffList.scroll_to_item(list.rowAt[this.scrollRow] ?? 0, "center");
+          this.scrollRow = null;
+        }
+        return list.items.length
+          ? v_virtual_list(diffId, list.items.length, list.items.map((it) => it.h), (i) => list.items[i].k, (range) => list.items.slice(range.start, range.end).map((it) => this.diffItem(it, t, where)))
+            .track_scroll(this.diffList).on_item_click((key, cx) => this.onDiffItem(key, cx)).size_full()
+          : div();
+      };
+      // At most FILES_MAX files at once, the rest behind one line: 2000 files would be 12000 elements in every frame.
+      // The open file is always among the shown ones.
+      const allFiles = this.files.length <= FILES_MAX || this.moreFiles === this.files || this.files.findIndex((f) => f.path === this.open) >= FILES_MAX, listed = allFiles ? this.files : this.files.slice(0, FILES_MAX);
+      const files = () => div().flex_none().h(Math.max(44, Math.min(this.files.length * 28 + 12, Math.max(200, Math.floor((this.panelH ?? 0) * 0.4))))).relative() // every file, up to 40 % of the panel.border_b(1).border_color(t.border)
+        .child(v_flex().id(`pr-files-${this.uid}`).absolute().inset_0().overflow_y_scroll().p(6).children(listed.map((f) => {
+          const parts = f.path.split("/"), name = parts.pop(), n = this.comments.filter((c) => c.file === f.path).length, drag = this.fileDragPath(f);
+          return h_flex().id(`f-${f.path}`).h(28).flex_none().px(8).gap(8).items_center().rounded(7).cursor_pointer().tooltip(drag ? `${f.path}. Drag it onto a terminal to paste its path.` : f.path)
+            .when(Boolean(drag), (e) => e.drag_paths([drag])) // a click still picks the file
+            .when(this.open === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.fh.focus(); this.askTop = false; this.pick(f.path, cx); })
+            .child(h_flex().flex_1().min_w(0).items_center().child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().min_w(0).truncate().child(name))
+              .when(this.open === f.path, (e) => e.child(h_flex().flex_none().ml(8).children(fileLink()))))
+            .children(rowMarks(this.fileMarks?.get(f.path), null).map((m) => chip(t, markLabel(div, t, m), t[m.color] ?? t.muted, m.security, `f-r-${f.path}`,
+              `The highest severity among this file's unresolved findings, from the cached analysis and reviews${m.words ? `: ${m.words}` : ""}. Open the review to see them.`)))
+            .when(n > 0, (e) => e.child(div().id(`f-c-${f.path}`).tooltip(`${n} pending ${n === 1 ? "comment" : "comments"} on this file`).text_size(TYPE.micro).text_color(t.accent).child(`● ${n}`)))
+            .when(f.add > 0, (e) => e.child(div().id(`f-a-${f.path}`).tooltip("Lines added in this file").text_size(TYPE.panel).text_color(t.ansi2).child(`+${f.add}`)))
+            .when(f.del > 0, (e) => e.child(div().id(`f-d-${f.path}`).tooltip("Lines removed in this file").text_size(TYPE.panel).text_color(t.ansi1).child(`−${f.del}`)));
+        })).when(!allFiles, (e) => e.child(div().id(`pr-files-more-${this.uid}`).h(28).flex_none().px(8).flex().items_center().rounded(7).text_size(TYPE.panel).text_color(t.accent).cursor_pointer()
+          .tooltip("List every changed file").hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { this.moreFiles = this.files; cx.notify(); }).child(`Show ${this.files.length - FILES_MAX} more files`)))
+          .when(!this.files.length, (e) => e.child(div().p(8).whitespace_normal().text_color(this.error ? t.ansi1 : t.dim).child(this.error || ((this.loading && !this.quietLoad) || this.restoring ? Spin(t, "Loading…") : "No changes against the base")))))
+        .child(Scrollbar.vertical(`pr-files-${this.uid}`).absolute().inset_0());
+      const diffBody = () => (this.mode === "file"
+        ? div().flex_1().min_h(0).relative()
+          .child(this.code ? Editor.new(this.code).size_full()
+            : this.md !== null ? v_flex().id(`pr-md-${this.uid}`).absolute().inset_0().overflow_y_scroll().p(14).child(TextView.markdown(`pr-mdv-${this.uid}`, this.md))
+            : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"))
+        : div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(TYPE.codePanel)
+          // A virtual list, as the review's diff: only the lines on screen are built (diffItems, diffItem). The press is
+          // kept here, outside the list, for onDiffItem: where it went down and whether shift was held.
+          // The event is in logical px, the items are laid out in the person's zoom: both in the items' px (as panelW).
+          .on_mouse_down("left", (e) => { this.press = { ...panelPress(e.local_position?.x, e.bounds?.width, settings().zoom, this.panelW ?? 380), shift: Boolean(e.modifiers?.shift) }; })
+          .child(diffLines())
+          .child(Scrollbar.vertical(diffId).absolute().inset_0()));
+      return dock(this, v_flex(), inView(), cx).on_size_change((size, cx) => { const z = settings().zoom || 1, h = size.height / z, w = size.width / z; if (Math.abs((this.panelH ?? 0) - h) > 8 || Math.abs((this.panelW ?? 0) - w) > 8) { this.panelH = h; this.panelW = w; cx.notify(); } })
+        .size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(TYPE.body)
+        .track_focus(this.fh).on_key_down((e, cx) => this.onKey(e, cx))
+        .child(header)
+        .when(Boolean(setupBanner(this, t)), (e) => e.child(setupBanner(this, t)))
+        .when(state === "setup", (e) => e.child(renderSetup(this, t, cx)))
+        .when(state === "picking", (e) => e.child(pickBody()))
+        .when(state === "selected", (e) => e
+          .when(Boolean(this.prSel && !shownIn(this.prSel)), (e) => e.child(h_flex().flex_none().flex_wrap().px(14).py(6).gap(8).items_center().bg(t.ansi3 + "1c").border_b(1).border_color(t.border).text_size(TYPE.small)
+            .child(div().flex_1().min_w(0).child(`This PR belongs to ${C.nameOf(ctxDoc(), prCtx(this.prSel))}.`))
+            .when(Boolean(C.revealOf(ctxDoc(), prCtx(this.prSel))), (e) => e.child(pill(`pr-acc-${this.uid}`, t, `Switch to ${C.labelOf(ctxDoc(), prCtx(this.prSel))}`, () => { const r = C.revealOf(ctxDoc(), prCtx(this.prSel)); setShared(r.key, r.value); }, false, "Switch the view to the context this PR belongs to")))
+            .child(pill(`pr-clear-${this.uid}`, t, "Clear", (_e, cx) => this.choose(null, cx), false, "Drop this PR selection"))))
+          .child(tabs)
+          .when(tab === "walk", (e) => e.child(this.walkView(t)))
+          .when(tab === "diff" && Boolean(this.error) && !this.files.length, (e) => e.child(v_flex().flex_1().min_h(0).p(14).gap(10)
+            .child(div().whitespace_normal().text_size(TYPE.small).child("This diff could not be loaded."))
+            .child(div().id(`pr-err-${this.uid}`).whitespace_normal().text_size(TYPE.panel).text_color(t.ansi1).child(String(this.error).replace(/^Error: /, "")))
+            .child(h_flex().gap(8)
+              .child(pill(`pr-retry-${this.uid}`, t, "Retry", (_e, cx) => { if (this.prSel) this.heads.delete(this.prSel.url); this.refresh(cx, true); }, false, "Load this diff again"))
+              .when(Boolean(named?.url), (e) => e.child(pill(`pr-err-web-${this.uid}`, t, "Open ↗", () => openUrl(named.url), false, openTip(named.url)))))))
+          .when(tab === "diff" && !(this.error && !this.files.length), (e) => e.child(files()).child(diffBody())))
+        .when(Boolean(this.note), (e) => e.child(div().flex_none().px(10).pt(6).text_size(TYPE.panel).whitespace_normal().text_color(/Could not|Not sent|Not a PR/.test(this.note ?? "") ? t.ansi1 : t.dim).child(this.note)))
+        // The pending comments: a count, not a main button. For a PR it opens the review's "Finish your review" (post to
+        // GitHub or send to an agent, after a preview); a branch without a PR has no review, so its comments go to the agent.
+        // Discard deletes them all: it asks once (a second click), and stands apart from the one filled button.
+        .when(state === "selected" && this.comments.length > 0, (e) => e.child(h_flex().flex_none().flex_wrap().justify_end().m(8).px(10).py(4).min_h(32).gap(8).items_center().rounded(8).bg(t.surface).border_1().border_color(t.border)
+          .child(div().flex_1().min_w(120).truncate().text_size(TYPE.small).child(pendingText(this.comments)))
+          .child(div().id(`rv-drop-${this.uid}`).flex_none().mr(8).h(24).px(4).flex().items_center().text_size(TYPE.panel).cursor_pointer().text_color(this.discardAsk ? t.ansi1 : t.muted).hover((x) => x.text_color(t.ansi1))
+            .tooltip(this.discardAsk ? "Click again to delete all pending comments. They were not sent." : "Delete all pending comments without sending them; asks once")
+            .on_click((_e, cx) => this.discardAll(cx)).child(this.discardAsk ? `Delete ${this.comments.length === 1 ? "this comment" : `all ${this.comments.length} comments`}?` : "Discard"))
+          .child(div().id(this.pr?.url ? `rv-finish-${this.uid}` : `rv-send-${this.uid}`).flex_none().px(10).h(24).flex().items_center().rounded(6).text_size(TYPE.panel).font_semibold().bg(t.solid).text_color(t.solid_foreground).cursor_pointer()
+            .tooltip(this.pr?.url ? "Open the review with a preview of these comments, then post them to the host or send them to an agent" : "Send all pending comments to the coding agent as one prompt")
+            .on_click((_e, cx) => { if (this.pr?.url) this.finishReview(); else if (canSend) this.sendReview(cx); }).child(this.pr?.url ? "Finish your review" : this.sending ? "…" : "Send to agent"))));
+    } catch (e) {
       // An exception is not a stopped frame: it is kept (recordRenderError: its own line, since Herdr's banner says
       // nothing more) and thrown on, so Herdr still shows that banner and the last frame that worked.
-      let el;
-      try { el = this.renderReview(cx); } catch (e) { this.recordRenderError(e, cx); throw e; } finally { this.drawing = false; }
-      layoutPump(cx); // the pictures laid out in this frame: the search for their better layout after it (stack.js), a timer only when one was
-      return el;
+      this.recordRenderError(e, cx);
+      throw e;
+    } finally {
+      // A frame that ended, by a return or an exception, is not the one Herdr stopped: only a frame cut before its
+      // end (not even a finally runs then) leaves drawing set for the next one to see.
+      this.drawing = false;
     }
-    if (this.view === "walk" && this.walkModel && walkModel() !== this.walkModel && !this.walkBusy) this.openWalk(cx, false); // picker changed: that model's cache
-    // Go to: a handed-over PR (outside render), and the reviews-in-progress items when that list changes.
-    if (shared("pr.goto")?.url && !this.gotoQueued) { this.gotoQueued = true; cx.timer.after(0, (cx) => { this.gotoQueued = false; this.takeGoto(cx); }); }
-    // shared() hands out a new object each time: compared by what the items are made of (views.js openSig), not by identity.
-    if (openSig(shared("review.open")) !== this.gotoSig) { this.gotoSig = openSig(shared("review.open")); cx.timer.after(0, () => this.publishGoto()); }
-    // Worktrees came (or went), or the view shows other contexts: its list again (written only when it differs).
-    if (wtKey() !== this.wtKey) cx.timer.after(0, () => this.wtCheck());
-    // A PR asked for by a click elsewhere (wantPick), also one from before this panel was there.
-    if (shared("pr.pick") && !this.pickQueued) { this.pickQueued = true; cx.timer.after(0, (cx) => { this.pickQueued = false; this.takePick(cx); }); }
-    if (this.spaceSeen !== undefined && location().space !== this.spaceSeen) { this.spaceSeen = location().space; cx.timer.after(0, (cx) => this.onSpace(cx)); }
-    if (!this.scanQueued && this.scanDue()) { this.scanQueued = true; cx.timer.after(0, (cx) => { this.scanQueued = false; this.scanIfDue(cx); }); }
-    // The selection is never dropped here: a PR the view hides gets a banner instead.
-    // refresh() notifies, which render may not: queue it once, right after this render.
-    // Only for what is shown: behind the list nothing is diffed (a focus change or a file written there costs nothing).
-    if (!this.refreshQueued && visible() && (this.prSel ? !this.picking : this.showsBranch()) && (this.key() !== this.context || (!this.prSel && this.root && this.dirty.has(this.root)))) {
-      this.refreshQueued = true;
-      cx.timer.after(0, (cx) => { this.refreshQueued = false; const same = this.key() === this.context; this.refresh(cx, same, same); });
-    }
-    const t = theme();
-    const add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
-    const named = this.pr ?? this.prSel, title = named ? `#${named.number} ${named.title ?? ""}` : this.base ? `vs ${this.base}` : "PR";
-    const anchor = this.anchor();
-    const where = this.open ? `${this.open.split("/").pop()}${anchor?.start !== undefined ? " " + uiLine(anchor) : ""}` : "whole diff";
-    const canSend = Boolean((this.root || this.pr) && !this.sending);
-    // Comments of the open file under their last line; the rest (whole file, line gone) above the diff.
-    const mine = this.comments.filter((c) => c.file === this.open), at = new Map(), loose = [];
-    for (const c of mine) { const i = anchorRow(this.rows, c); if (i < 0) loose.push(c); else at.set(i, [...(at.get(i) ?? []), c]); }
-    // Syntax colours outside render, a slice at a time (a big file takes longer than Herdr's ~50 ms per slice); the
-    // rows show plain until their file is done.
-    // New rows (the file changed on disk): until they are coloured, a row whose text stayed keeps its colours.
-    if (this.hl?.rows !== this.rows) {
-      const old = this.hl?.spans && this.hl.file === this.open ? this.hl : null;
-      this.hl = { rows: this.rows, file: this.open, job: highlightJob(this.rows, langOf(this.open ?? "", this.rows.first)), spans: null, kept: old && this.rows.map((r, i) => (old.rows[i]?.text === r.text ? old.spans[i] : null)) };
-      this.highlightMore(cx, this.hl);
-    } else if (!this.hl.spans && Date.now() - this.hl.at > HL_STALE) this.hl.spans = this.rows.map((_r, i) => this.hl.kept?.[i] ?? []); // its slice never came back
-    this.spans = this.hl.spans ?? this.hl.kept;
-    const diffId = `pr-diff-${this.uid}`;
-    const state = this.view === "setup" ? "setup" : panelState({ chosen: this.prSel ?? (this.branchPicked || this.restoring), picking: this.picking });
-    const tab = bodyTab(this.view), chosen = this.prSel ? `#${this.prSel.number}` : "branch";
-    if (state === "picking" && !this.srcAsked) { this.srcAsked = true; cx.timer.after(0, (cx) => this.loadSource(cx)); } // the list, once, after this render
-    const back = (_e, cx) => { this.picking = true; this.loadSource(cx); cx.notify(); };
-    const resume = this.pr?.url ? (shared("review.open") ?? []).find((r) => r.url === this.pr.url) : null; // this PR's review in progress
-    // The header: picking shows the list's title (and the way back to the chosen PR); a chosen PR its title and actions.
-    const header = state === "selected"
-      ? h_flex().min_h(42).flex_none().flex_wrap().justify_end().pl(8).pr(10).py(5).gap(6).items_center().border_b(1).border_color(t.border) // narrow: the buttons wrap under the title
-        .child(div().id(`pr-back-${this.uid}`).flex_none().w(26).h(26).flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.muted)
-          .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("All PRs").on_click(back).child("←"))
-        .child(div().id(`pr-title-${this.uid}`).tooltip(title).flex_1().min_w(150).max_h(36).overflow_hidden().whitespace_normal().line_height(1.35).font_semibold().child(title)) // two lines, then cut
-        .child(pill(`pr-reload-${this.uid}`, t, this.loading && !this.quietLoad ? "…" : "↻", (_e, cx) => { if (this.prSel) this.heads.delete(this.prSel.url); this.refresh(cx, true); }, false, "Reload this PR's diff and details", "Reload PR"))
-        .children(editorLink(this, t, `hd-${this.uid}`, { root: this.checkoutRoot(), foreign: this.editorForeign() }, cx)) // the PR's checkout (a trusted PR), or the branch's repo
-        .when(Boolean(named?.url), (e) => e.child(pill("pr-web", t, "Open ↗", () => openUrl(named.url), false, openTip(named.url))))
-        // The way into the review is the header's one filled button; Resume once this PR's review was started.
-        .when(Boolean(this.pr?.url), (e) => e.child(div().id(`pr-rv-${this.uid}`).tooltip(resume ? "Continue this review where you left it" : "Open this PR in the review layout").flex_none().px(12).h(26).flex().items_center().rounded(6)
-          .text_size(TYPE.small).font_semibold().bg(t.solid).text_color(t.solid_foreground).cursor_pointer().on_click(() => this.toReview(resume?.target ?? this.prSel ?? this.branchTarget())).child(resume ? "Resume" : "Review")))
-      : h_flex().min_h(42).flex_none().flex_wrap().justify_end().px(14).py(5).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().flex_1().min_w(110).truncate().font_semibold().child(state === "setup" ? "Setup" : "Pull requests"))
-        .when(state === "picking", (e) => e.child(pill(`pr-explore-${this.uid}`, t, "Explore…", () => startExplore(location().cwd ?? null), false, "Explore a topic: ask about something in this repo's code, in the review layout"))
-          .child(pill(`pr-setup-${this.uid}`, t, "Setup", (_e, cx) => { this.picking = false; this.view = "setup"; runSetup(this, cx, false); cx.notify(); }, false, "Check which programs this mod needs are installed"))
-          .child(pill(`pr-cleanup-${this.uid}`, t, "Clean up…", () => run("pr-review.cleanup"), false, "List the clones this mod made that can go, and clean them up")))
-        .when(state === "picking" && Boolean(this.prSel ?? this.branchPicked), (e) => e.child(pill(`pr-pick-done-${this.uid}`, t, `Back to ${chosen} →`, (_e, cx) => { this.picking = false; cx.notify(); }, false, this.prSel ? `Return to PR ${chosen}` : "Return to the current branch's diff")));
-    // The selected PR's tabs: Diff | Walkthrough, its size; a branch diff also offers its files as they are now.
-    const seg = (k, label, click) => div().id(`pr-tab-${k}-${this.uid}`).px(10).h(22).flex().items_center().rounded(5).cursor_pointer().text_size(TYPE.small).tooltip(k === "diff" ? "Changed files and the diff; click a line to comment" : "The review's AI analysis in reading order, if you ran it")
-      .bg(tab === k ? t.selected : t.chrome).text_color(tab === k ? t.foreground : t.muted).on_click(click).child(label);
-    const tabs = h_flex().flex_none().flex_wrap().px(10).py(6).gap(8).items_center().border_b(1).border_color(t.border)
-      .child(h_flex().flex_none().p(2).gap(2).rounded(7).border_1().border_color(t.border)
-        .child(seg("diff", "Diff", (_e, cx) => { this.view = "diff"; cx.notify(); }))
-        .child(seg("walk", "Walkthrough", (_e, cx) => this.openWalk(cx, false))))
-      .child(h_flex().flex_1().gap(6).items_center().text_size(TYPE.panel).when(!this.files.length, (e) => e.invisible()).child(div().id(`pr-add-${this.uid}`).tooltip("Lines added in this diff").text_color(t.ansi2).child(`+${add}`)).child(div().id(`pr-del-${this.uid}`).tooltip("Lines removed in this diff").text_color(t.ansi1).child(`−${del}`))
-        // What the review knows of this PR (loadMarks): its risk mark and how many findings are unresolved.
-        .children(named?.url ? this.riskChips(t, named.url, `pr-sel-${this.uid}`) : [])
-        // The count is the review's own (its registry entry: findingCounts over the groups), so both places agree: what
-        // still needs work, then the fixes the PR carries that wait on a check.
-        .when(Boolean(findingsShort(resume?.progress)), (e) => e.child(div().id(`pr-sel-n-${this.uid}`).tooltip("The findings of this PR's review, as its Findings tab counts them: what still needs work, then what waits on a check in the PR. Resume shows them.")
-          .text_color(t.muted).child(findingsShort(resume.progress)))))
-      .when(tab === "diff" && this.files.length > 0, (e) => e.child(pill(`pr-wrap-${this.uid}`, t, shared("review.wrap") === true ? "Wrap on" : "Wrap off", () => setShared("review.wrap", shared("review.wrap") !== true), false,
-        "Long lines wrap, or are cut at the panel's edge. The review's Line wrap switch is the same setting.")))
-      .when(tab === "diff" && Boolean(this.open && !this.patch), (e) => e
-        .child(pill(`mode-${this.uid}`, t, this.mode === "file" ? "Diff view" : "File view", (_e, cx) => this.setMode(this.mode === "file" ? "diff" : "file", cx), false, "Switch between the diff and the whole file")));
-    // The open file at the picked line, in the person's editor: for a branch, and for a PR whose checkout the review
-    // made. It stands at the file's name in the list (the open file's row), its ▾ at the link.
-    const fileLink = () => editorLink(this, t, `file-${this.uid}`, { root: this.checkoutRoot(), file: this.open, line: (this.sel !== null && this.rows[this.sel]?.number) || this.rows.find((r) => r.number)?.number || null, foreign: this.editorForeign(), where: this.prSel ? "in the checkout of this PR" : "in this checkout" }, cx);
-    // Picking: reviews in progress and the sources' list in one scroll, so nothing stacks over anything.
-    // The bodies are built only when they are shown (pickBody, files, diffBody are asked for below): a frame with a
-    // PR chosen built the whole list of PRs before, and one with the list shown every file and diff line.
-    const pickId = `pr-pick-${this.uid}`;
-    const pickBody = () => div().flex_1().min_h(0).relative()
-      .child(v_flex().id(pickId).absolute().inset_0().overflow_y_scroll()
-        .when((({ shown, left }) => shown.length + left.length > 0 || Boolean(this.undo))(this.panelProgress()), (e) => e.child(this.openReviews(t)))
-        .child(this.picker(t)))
-      .child(Scrollbar.vertical(pickId).absolute().inset_0());
-    // The composer: under the selected lines, at the top for the whole file, or in place of the comment being edited.
-    const lo = Math.min(this.sel ?? -1, this.selEnd ?? this.sel ?? -1), hi = Math.max(this.sel ?? -1, this.selEnd ?? this.sel ?? -1);
-    const composeAt = this.editing || this.mode === "file" ? null : this.askTop ? "top" : this.sel !== null ? hi : null;
-    const diffLines = () => {
-      const list = this.diffItems({ composeAt, at, loose, lo });
-      // A line to bring into view (j/k, a file just opened, a context come back to): asked of the list once it is
-      // drawn with its items.
-      if (this.scrollRow !== null && this.scrollRow !== undefined && list.items.length) {
-        if (this.scrollRow === "top") this.diffList.scroll_to_item(0, "top"); else this.diffList.scroll_to_item(list.rowAt[this.scrollRow] ?? 0, "center");
-        this.scrollRow = null;
-      }
-      return list.items.length
-        ? v_virtual_list(diffId, list.items.length, list.items.map((it) => it.h), (i) => list.items[i].k, (range) => list.items.slice(range.start, range.end).map((it) => this.diffItem(it, t, where)))
-          .track_scroll(this.diffList).on_item_click((key, cx) => this.onDiffItem(key, cx)).size_full()
-        : div();
-    };
-    // At most FILES_MAX files at once, the rest behind one line: 2000 files would be 12000 elements in every frame.
-    // The open file is always among the shown ones.
-    const allFiles = this.files.length <= FILES_MAX || this.moreFiles === this.files || this.files.findIndex((f) => f.path === this.open) >= FILES_MAX, listed = allFiles ? this.files : this.files.slice(0, FILES_MAX);
-    const files = () => div().flex_none().h(Math.max(44, Math.min(this.files.length * 28 + 12, Math.max(200, Math.floor((this.panelH ?? 0) * 0.4))))).relative() // every file, up to 40 % of the panel.border_b(1).border_color(t.border)
-      .child(v_flex().id(`pr-files-${this.uid}`).absolute().inset_0().overflow_y_scroll().p(6).children(listed.map((f) => {
-        const parts = f.path.split("/"), name = parts.pop(), n = this.comments.filter((c) => c.file === f.path).length, drag = this.fileDragPath(f);
-        return h_flex().id(`f-${f.path}`).h(28).flex_none().px(8).gap(8).items_center().rounded(7).cursor_pointer().tooltip(drag ? `${f.path}. Drag it onto a terminal to paste its path.` : f.path)
-          .when(Boolean(drag), (e) => e.drag_paths([drag])) // a click still picks the file
-          .when(this.open === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.fh.focus(); this.askTop = false; this.pick(f.path, cx); })
-          .child(h_flex().flex_1().min_w(0).items_center().child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().min_w(0).truncate().child(name))
-            .when(this.open === f.path, (e) => e.child(h_flex().flex_none().ml(8).children(fileLink()))))
-          .children(rowMarks(this.fileMarks?.get(f.path), null).map((m) => chip(t, markLabel(div, t, m), t[m.color] ?? t.muted, m.security, `f-r-${f.path}`,
-            `The highest severity among this file's unresolved findings, from the cached analysis and reviews${m.words ? `: ${m.words}` : ""}. Open the review to see them.`)))
-          .when(n > 0, (e) => e.child(div().id(`f-c-${f.path}`).tooltip(`${n} pending ${n === 1 ? "comment" : "comments"} on this file`).text_size(TYPE.micro).text_color(t.accent).child(`● ${n}`)))
-          .when(f.add > 0, (e) => e.child(div().id(`f-a-${f.path}`).tooltip("Lines added in this file").text_size(TYPE.panel).text_color(t.ansi2).child(`+${f.add}`)))
-          .when(f.del > 0, (e) => e.child(div().id(`f-d-${f.path}`).tooltip("Lines removed in this file").text_size(TYPE.panel).text_color(t.ansi1).child(`−${f.del}`)));
-      })).when(!allFiles, (e) => e.child(div().id(`pr-files-more-${this.uid}`).h(28).flex_none().px(8).flex().items_center().rounded(7).text_size(TYPE.panel).text_color(t.accent).cursor_pointer()
-        .tooltip("List every changed file").hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { this.moreFiles = this.files; cx.notify(); }).child(`Show ${this.files.length - FILES_MAX} more files`)))
-        .when(!this.files.length, (e) => e.child(div().p(8).whitespace_normal().text_color(this.error ? t.ansi1 : t.dim).child(this.error || ((this.loading && !this.quietLoad) || this.restoring ? Spin(t, "Loading…") : "No changes against the base")))))
-      .child(Scrollbar.vertical(`pr-files-${this.uid}`).absolute().inset_0());
-    const diffBody = () => (this.mode === "file"
-      ? div().flex_1().min_h(0).relative()
-        .child(this.code ? Editor.new(this.code).size_full()
-          : this.md !== null ? v_flex().id(`pr-md-${this.uid}`).absolute().inset_0().overflow_y_scroll().p(14).child(TextView.markdown(`pr-mdv-${this.uid}`, this.md))
-          : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"))
-      : div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(TYPE.codePanel)
-        // A virtual list, as the review's diff: only the lines on screen are built (diffItems, diffItem). The press is
-        // kept here, outside the list, for onDiffItem: where it went down and whether shift was held.
-        // The event is in logical px, the items are laid out in the person's zoom: both in the items' px (as panelW).
-        .on_mouse_down("left", (e) => { this.press = { ...panelPress(e.local_position?.x, e.bounds?.width, settings().zoom, this.panelW ?? 380), shift: Boolean(e.modifiers?.shift) }; })
-        .child(diffLines())
-        .child(Scrollbar.vertical(diffId).absolute().inset_0()));
-    return dock(this, v_flex(), inView(), cx).on_size_change((size, cx) => { const z = settings().zoom || 1, h = size.height / z, w = size.width / z; if (Math.abs((this.panelH ?? 0) - h) > 8 || Math.abs((this.panelW ?? 0) - w) > 8) { this.panelH = h; this.panelW = w; cx.notify(); } })
-      .size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(TYPE.body)
-      .track_focus(this.fh).on_key_down((e, cx) => this.onKey(e, cx))
-      .child(header)
-      .when(Boolean(setupBanner(this, t)), (e) => e.child(setupBanner(this, t)))
-      .when(state === "setup", (e) => e.child(renderSetup(this, t, cx)))
-      .when(state === "picking", (e) => e.child(pickBody()))
-      .when(state === "selected", (e) => e
-        .when(Boolean(this.prSel && !shownIn(this.prSel)), (e) => e.child(h_flex().flex_none().flex_wrap().px(14).py(6).gap(8).items_center().bg(t.ansi3 + "1c").border_b(1).border_color(t.border).text_size(TYPE.small)
-          .child(div().flex_1().min_w(0).child(`This PR belongs to ${C.nameOf(ctxDoc(), prCtx(this.prSel))}.`))
-          .when(Boolean(C.revealOf(ctxDoc(), prCtx(this.prSel))), (e) => e.child(pill(`pr-acc-${this.uid}`, t, `Switch to ${C.labelOf(ctxDoc(), prCtx(this.prSel))}`, () => { const r = C.revealOf(ctxDoc(), prCtx(this.prSel)); setShared(r.key, r.value); }, false, "Switch the view to the context this PR belongs to")))
-          .child(pill(`pr-clear-${this.uid}`, t, "Clear", (_e, cx) => this.choose(null, cx), false, "Drop this PR selection"))))
-        .child(tabs)
-        .when(tab === "walk", (e) => e.child(this.walkView(t)))
-        .when(tab === "diff" && Boolean(this.error) && !this.files.length, (e) => e.child(v_flex().flex_1().min_h(0).p(14).gap(10)
-          .child(div().whitespace_normal().text_size(TYPE.small).child("This diff could not be loaded."))
-          .child(div().id(`pr-err-${this.uid}`).whitespace_normal().text_size(TYPE.panel).text_color(t.ansi1).child(String(this.error).replace(/^Error: /, "")))
-          .child(h_flex().gap(8)
-            .child(pill(`pr-retry-${this.uid}`, t, "Retry", (_e, cx) => { if (this.prSel) this.heads.delete(this.prSel.url); this.refresh(cx, true); }, false, "Load this diff again"))
-            .when(Boolean(named?.url), (e) => e.child(pill(`pr-err-web-${this.uid}`, t, "Open ↗", () => openUrl(named.url), false, openTip(named.url)))))))
-        .when(tab === "diff" && !(this.error && !this.files.length), (e) => e.child(files()).child(diffBody())))
-      .when(Boolean(this.note), (e) => e.child(div().flex_none().px(10).pt(6).text_size(TYPE.panel).whitespace_normal().text_color(/Could not|Not sent|Not a PR/.test(this.note ?? "") ? t.ansi1 : t.dim).child(this.note)))
-      // The pending comments: a count, not a main button. For a PR it opens the review's "Finish your review" (post to
-      // GitHub or send to an agent, after a preview); a branch without a PR has no review, so its comments go to the agent.
-      // Discard deletes them all: it asks once (a second click), and stands apart from the one filled button.
-      .when(state === "selected" && this.comments.length > 0, (e) => e.child(h_flex().flex_none().flex_wrap().justify_end().m(8).px(10).py(4).min_h(32).gap(8).items_center().rounded(8).bg(t.surface).border_1().border_color(t.border)
-        .child(div().flex_1().min_w(120).truncate().text_size(TYPE.small).child(pendingText(this.comments)))
-        .child(div().id(`rv-drop-${this.uid}`).flex_none().mr(8).h(24).px(4).flex().items_center().text_size(TYPE.panel).cursor_pointer().text_color(this.discardAsk ? t.ansi1 : t.muted).hover((x) => x.text_color(t.ansi1))
-          .tooltip(this.discardAsk ? "Click again to delete all pending comments. They were not sent." : "Delete all pending comments without sending them; asks once")
-          .on_click((_e, cx) => this.discardAll(cx)).child(this.discardAsk ? `Delete ${this.comments.length === 1 ? "this comment" : `all ${this.comments.length} comments`}?` : "Discard"))
-        .child(div().id(this.pr?.url ? `rv-finish-${this.uid}` : `rv-send-${this.uid}`).flex_none().px(10).h(24).flex().items_center().rounded(6).text_size(TYPE.panel).font_semibold().bg(t.solid).text_color(t.solid_foreground).cursor_pointer()
-          .tooltip(this.pr?.url ? "Open the review with a preview of these comments, then post them to the host or send them to an agent" : "Send all pending comments to the coding agent as one prompt")
-          .on_click((_e, cx) => { if (this.pr?.url) this.finishReview(); else if (canSend) this.sendReview(cx); }).child(this.pr?.url ? "Finish your review" : this.sending ? "…" : "Send to agent"))));
   }
 
 }
